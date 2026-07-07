@@ -1,0 +1,44 @@
+llm:
+  provider: ollama              # ollama | openai | azure | anthropic | gemini
+  model: llama3.1
+  base_url: http://localhost:11434
+  api_key: null
+  timeout: 300
+
+embedding:
+  model: all-MiniLM-L6-v2
+  # dimensions: 384             # auto-detected from model
+
+storage:
+  # Memory store location. null → fallback to <project_dir>/memory/
+  # Set to e.g. "D:/my-rag-memory" for a custom location.
+  memory_dir: null
+  # Derived paths are computed at runtime from the resolved memory_dir.
+  # Do not set these manually unless you want to override.
+  # chroma_path: <memory_dir>/chroma
+  # graph_path: <memory_dir>/graph.json
+  # registry_path: <memory_dir>/registry.db
+
+chunking:
+  strategy: heading             # heading | fixed | recursive
+  max_chunk_tokens: 512
+  overlap_tokens: 64
+
+retrieval:
+  top_k: 20                     # candidates from vector search
+  final_k: 5                    # results returned
+  graph_expansion_depth: 2
+  reranker: bm25                # bm25 | none
+
+mcp:
+  stdio: true
+  http:
+    enabled: true
+    host: 127.0.0.1
+    port: 8765
+
+sources:
+  local:
+    - name: project-docs
+      path: ./docs
+      glob: "**/*.md"
