@@ -53,6 +53,11 @@ class RetrievalConfig(BaseModel):
     reranker: str = "bm25"
 
 
+class ExtractionConfig(BaseModel):
+    enabled: bool = True
+    fail_gracefully: bool = True
+
+
 class HttpConfig(BaseModel):
     enabled: bool = True
     host: str = "127.0.0.1"
@@ -80,6 +85,7 @@ class AppConfig(BaseModel):
     storage: StorageConfig = StorageConfig()
     chunking: ChunkingConfig = ChunkingConfig()
     retrieval: RetrievalConfig = RetrievalConfig()
+    extraction: ExtractionConfig = ExtractionConfig()
     mcp: McpConfig = McpConfig()
     sources: SourcesConfig = SourcesConfig()
 

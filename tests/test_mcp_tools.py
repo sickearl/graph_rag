@@ -168,3 +168,53 @@ class TestMcpTools:
         #region Assert
         assert "error" in result
         #endregion
+
+    def test_extraction_disabled_skips_entities(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx(tmp_dir)
+        ctx.config.extraction.enabled = False
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        #endregion
+
+        #region Act
+        result = add_doc(ctx, str(doc_path), source_name="test")
+        #endregion
+
+        #region Assert
+        assert result["docs_ingested"] == 1
+        assert result["chunks_created"] > 0
+        assert result["entities_extracted"] == 0
+        assert result["relations_extracted"] == 0
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_extraction_failure_is_graceful(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx(tmp_dir)
+
+        def failing_llm(system_prompt: str, user_prompt: str) -> str:
+            raise RuntimeError("LLM unavailable")
+
+        ctx._entity_extractor = EntityExtractor(ctx.graph_store, llm_callable=failing_llm)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        #endregion
+
+        #region Act
+        result = add_doc(ctx, str(doc_path), source_name="test")
+        #endregion
+
+        #region Assert
+        assert result["docs_ingested"] == 1
+        assert result["chunks_created"] > 0
+        assert result["entities_extracted"] == 0
+        assert result["relations_extracted"] == 0
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion

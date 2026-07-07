@@ -163,7 +163,18 @@ class ToolContext:
         if all_chunks:
             ref_ext = ReferenceExtractor(self.graph_store)
             ref_edges = ref_ext.extract_from_chunks(all_chunks)
-            ent_count, rel_count = self.entity_extractor.extract_from_chunks(all_chunks)
+            if self.config.extraction.enabled:
+                try:
+                    ent_count, rel_count = self.entity_extractor.extract_from_chunks(all_chunks)
+                except Exception:
+                    if self.config.extraction.fail_gracefully:
+                        ent_count = 0
+                        rel_count = 0
+                    else:
+                        raise
+            else:
+                ent_count = 0
+                rel_count = 0
         else:
             ref_edges = 0
             ent_count = 0
