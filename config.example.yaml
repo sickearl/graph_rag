@@ -24,7 +24,10 @@ llm:
   timeout: 300
 
 embedding:
+  provider: sentence-transformers  # sentence-transformers | openai | azure | cohere | ...
   model: all-MiniLM-L6-v2
+  api_key: null                 # set via EMBEDDING_API_KEY env var for remote providers
+  base_url: null                # for Azure or custom endpoints
   # dimensions: 384             # auto-detected from model
 
 storage:

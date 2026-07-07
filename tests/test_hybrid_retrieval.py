@@ -1,13 +1,13 @@
 """Tests for hybrid.py and citations.py: retrieval pipeline."""
 
-from src.ingest.chunker import StructureAwareChunker
-from src.ingest.entity_extractor import EntityExtractor
-from src.ingest.references import ReferenceExtractor
-from src.ingest.markdown_parser import parse_markdown
-from src.retrieval.citations import build_citation, to_search_result
-from src.retrieval.hybrid import HybridRetriever
-from src.retrieval.reranker import rerank
-from src.models import Chunk
+from graph_rag.ingest.chunker import StructureAwareChunker
+from graph_rag.ingest.entity_extractor import EntityExtractor
+from graph_rag.ingest.references import ReferenceExtractor
+from graph_rag.ingest.markdown_parser import parse_markdown
+from graph_rag.retrieval.citations import build_citation, to_search_result
+from graph_rag.retrieval.hybrid import HybridRetriever
+from graph_rag.retrieval.reranker import rerank
+from graph_rag.models import Chunk
 from tests.conftest import mock_llm_callable
 
 

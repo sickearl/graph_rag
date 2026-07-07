@@ -1,6 +1,6 @@
 """Tests for pdf_parser.py."""
 
-from src.ingest.pdf_parser import parse_pdf
+from graph_rag.ingest.pdf_parser import parse_pdf
 
 
 class TestParsePdf:

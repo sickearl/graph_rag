@@ -1,6 +1,6 @@
 """Tests for graph_store.py: NetworkX + JSON persistence."""
 
-from src.models import Chunk, Entity, Relation
+from graph_rag.models import Chunk, Entity, Relation
 
 
 class TestGraphStore:
@@ -87,7 +87,7 @@ class TestGraphStore:
 
     def test_persistence(self, tmp_dir):
         #region Arrange
-        from src.store.graph_store import GraphStore
+        from graph_rag.store.graph_store import GraphStore
         gs1 = GraphStore(str(tmp_dir / "graph.json"))
         chunk = Chunk.create("d1", "test.md", ["A"], "content", 1, 5)
         gs1.add_chunk(chunk)

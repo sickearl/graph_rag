@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from src.config import (
+from graph_rag.config import (
     _deep_merge,
     find_config_files,
     get_user_config_dir,
@@ -58,7 +58,7 @@ class TestResolveMemoryDir:
         #endregion
 
         #region Act
-        with patch("src.config._is_writable", return_value=False):
+        with patch("graph_rag.config._is_writable", return_value=False):
             result = resolve_memory_dir(str(bad_path), project_dir)
         #endregion
 
@@ -203,7 +203,7 @@ class TestGetUserConfigDir:
         #endregion
 
         #region Act
-        with patch("src.config.os.name", "nt"):
+        with patch("graph_rag.config.os.name", "nt"):
             result = get_user_config_dir()
         #endregion
 

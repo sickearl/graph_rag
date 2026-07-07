@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from src.ingest.chunker import StructureAwareChunker
-from src.ingest.entity_extractor import EntityExtractor
-from src.models import Chunk, DocNode
-from src.store.graph_store import GraphStore
-from src.store.registry import Registry
-from src.store.vector_store import VectorStore
+from graph_rag.ingest.chunker import StructureAwareChunker
+from graph_rag.ingest.entity_extractor import EntityExtractor
+from graph_rag.models import Chunk, DocNode
+from graph_rag.store.graph_store import GraphStore
+from graph_rag.store.registry import Registry
+from graph_rag.store.vector_store import VectorStore
 
 
 SAMPLE_MARKDOWN = """# Sample documentation for ingestion testing
@@ -189,7 +189,7 @@ def entity_extractor(graph_store):
 @pytest.fixture
 def sample_doc(sample_markdown_path):
     """Parse the sample markdown into a DocNode."""
-    from src.ingest.markdown_parser import parse_markdown
+    from graph_rag.ingest.markdown_parser import parse_markdown
     return parse_markdown(str(sample_markdown_path), sample_markdown_path.read_text(encoding="utf-8"))
 
 

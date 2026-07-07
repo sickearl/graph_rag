@@ -3,9 +3,9 @@
 import json
 from pathlib import Path
 
-from src.config import load_config
-from src.ingest.entity_extractor import EntityExtractor
-from src.mcp.tools import ToolContext, search_docs, add_doc, graph_stats, list_sources, list_docs
+from graph_rag.config import load_config
+from graph_rag.ingest.entity_extractor import EntityExtractor
+from graph_rag.mcp.tools import ToolContext, search_docs, add_doc, graph_stats, list_sources, list_docs
 from tests.conftest import mock_llm_callable, SAMPLE_MARKDOWN
 
 

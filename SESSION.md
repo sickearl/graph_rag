@@ -151,24 +151,24 @@ llm:
 
 ### 3. Ingest local docs
 ```powershell
-python -m src.cli ingest --source project-docs
+python -m graph_rag.cli ingest --source project-docs
 ```
 
 ### 4. Search from CLI
 ```powershell
-python -m src.cli search "how to configure OIDC"
+python -m graph_rag.cli search "how to configure OIDC"
 ```
 
 ### 5. Start MCP server (for LLM clients)
 ```powershell
 # stdio mode (for OpenCode, Claude Desktop, etc.)
-python -m src.mcp.server
+python -m graph_rag.mcp.server
 
 # HTTP mode
-python -m src.mcp.server --http
+python -m graph_rag.mcp.server --http
 
 # With explicit config (instance-specific)
-python -m src.mcp.server --config D:/configs/instance-b.yaml
+python -m graph_rag.mcp.server --config D:/configs/instance-b.yaml
 ```
 
 ### 6. Add to OpenCode MCP config
@@ -177,7 +177,7 @@ python -m src.mcp.server --config D:/configs/instance-b.yaml
   "mcpServers": {
     "graph-rag": {
       "command": "C:\\Devel\\genai\\graph-rag\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "src.mcp.server"]
+      "args": ["-m", "graph_rag.mcp.server"]
     }
   }
 }
@@ -194,22 +194,22 @@ Config layers (lowest → highest priority, deep-merged):
 
 ```powershell
 # Instance A — repo config + memory in <repo>/memory/
-python -m src.cli ingest --source project-docs
+python -m graph_rag.cli ingest --source project-docs
 
 # Instance B — same repo, different config + memory
-python -m src.cli --config D:/configs/instance-b.yaml ingest --source project-docs
+python -m graph_rag.cli --config D:/configs/instance-b.yaml ingest --source project-docs
 
 # Instance C — env-var driven
 $env:GRAPH_RAG_CONFIG = "D:/configs/instance-c.yaml"
 $env:MEMORY_DIR = "D:/memory-c"
-python -m src.cli ingest --source project-docs
+python -m graph_rag.cli ingest --source project-docs
 
 # Agent config pointing to instance B
 {
   "mcpServers": {
     "graph-rag-b": {
       "command": "python",
-      "args": ["-m", "src.mcp.server", "--config", "D:/configs/instance-b.yaml"]
+      "args": ["-m", "graph_rag.mcp.server", "--config", "D:/configs/instance-b.yaml"]
     }
   }
 }

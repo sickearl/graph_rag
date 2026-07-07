@@ -1,7 +1,7 @@
 """Tests for citations.py."""
 
-from src.retrieval.citations import build_citation, to_search_result
-from src.models import SearchResult
+from graph_rag.retrieval.citations import build_citation, to_search_result
+from graph_rag.models import SearchResult
 
 
 class TestBuildCitation:

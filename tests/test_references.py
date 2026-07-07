@@ -1,7 +1,7 @@
 """Tests for references.py: cross-reference extraction."""
 
-from src.ingest.references import ReferenceExtractor, _normalize_heading, _resolve_anchor
-from src.models import Chunk
+from graph_rag.ingest.references import ReferenceExtractor, _normalize_heading, _resolve_anchor
+from graph_rag.models import Chunk
 
 
 class TestNormalizeHeading:

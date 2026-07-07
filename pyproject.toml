@@ -36,14 +36,14 @@ dev = [
 ]
 
 [project.scripts]
-graph-rag = "src.cli:app"
+graph-rag = "graph_rag.cli:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src"]
+packages = ["graph_rag"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["graph_rag"]
 asyncio_mode = "auto"
 
 [tool.ruff]

@@ -1,6 +1,6 @@
 """Tests for markdown_parser.py."""
 
-from src.ingest.markdown_parser import parse_markdown
+from graph_rag.ingest.markdown_parser import parse_markdown
 
 
 class TestParseMarkdown:

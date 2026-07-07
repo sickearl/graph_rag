@@ -2,8 +2,8 @@
 
 import json
 
-from src.ingest.entity_extractor import EntityExtractor, _parse_llm_response
-from src.models import Chunk
+from graph_rag.ingest.entity_extractor import EntityExtractor, _parse_llm_response
+from graph_rag.models import Chunk
 
 
 class TestParseLlmResponse:

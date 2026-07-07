@@ -1,7 +1,7 @@
 """Tests for chunker.py: structure-aware chunking."""
 
-from src.ingest.chunker import StructureAwareChunker
-from src.models import DocNode
+from graph_rag.ingest.chunker import StructureAwareChunker
+from graph_rag.models import DocNode
 
 
 class TestStructureAwareChunker:

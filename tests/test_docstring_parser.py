@@ -1,6 +1,6 @@
 """Tests for docstring_parser.py."""
 
-from src.ingest.docstring_parser import parse_docstrings
+from graph_rag.ingest.docstring_parser import parse_docstrings
 
 
 class TestParseDocstrings:
