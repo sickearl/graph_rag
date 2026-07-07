@@ -162,13 +162,13 @@ python -m graph_rag.cli search "how to configure OIDC"
 ### 5. Start MCP server (for LLM clients)
 ```powershell
 # stdio mode (for OpenCode, Claude Desktop, etc.)
-python -m graph_rag.mcp.server
+python -m graph_rag.cli serve
 
 # HTTP mode
-python -m graph_rag.mcp.server --http
+python -m graph_rag.cli serve --http
 
 # With explicit config (instance-specific)
-python -m graph_rag.mcp.server --config D:/configs/instance-b.yaml
+python -m graph_rag.cli serve --config D:/configs/instance-b.yaml
 ```
 
 ### 6. Add to OpenCode MCP config
@@ -177,7 +177,7 @@ python -m graph_rag.mcp.server --config D:/configs/instance-b.yaml
   "mcpServers": {
     "graph-rag": {
       "command": "C:\\Devel\\genai\\graph-rag\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "graph_rag.mcp.server"]
+      "args": ["-m", "graph_rag.cli", "serve"]
     }
   }
 }
@@ -209,7 +209,7 @@ python -m graph_rag.cli ingest --source project-docs
   "mcpServers": {
     "graph-rag-b": {
       "command": "python",
-      "args": ["-m", "graph_rag.mcp.server", "--config", "D:/configs/instance-b.yaml"]
+      "args": ["-m", "graph_rag.cli", "serve", "--config", "D:/configs/instance-b.yaml"]
     }
   }
 }

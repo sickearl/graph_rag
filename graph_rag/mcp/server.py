@@ -3,18 +3,17 @@
 Exposes 8 tools via the Model Context Protocol. Supports both stdio
 and HTTP/SSE transports.
 
-Usage:
+Server is started via the CLI:
     # stdio (default, for agents)
-    python -m graph_rag.mcp.server [--config <path>]
+    python -m graph_rag.cli serve [--config <path>]
 
     # HTTP/SSE
-    python -m graph_rag.mcp.server --http [--config <path>]
+    python -m graph_rag.cli serve --http [--config <path>]
 """
 
 from __future__ import annotations
 
 import json
-import sys
 from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -167,50 +166,3 @@ def run_http(host: str = "127.0.0.1", port: int = 8765, config_path: Optional[st
     server.settings.host = host
     server.settings.port = port
     server.run(transport="streamable-http")
-
-
-def _parse_args(argv: list[str]) -> tuple[bool, Optional[str]]:
-    """Parse --http and --config from argv.
-
-    Returns:
-        Tuple of (use_http, config_path).
-    """
-    use_http = False
-    config_path: Optional[str] = None
-
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--http":
-            use_http = True
-        elif arg in ("--config", "-c"):
-            if i + 1 < len(argv):
-                config_path = argv[i + 1]
-                i += 1
-        elif arg.startswith("--config="):
-            config_path = arg.split("=", 1)[1]
-        i += 1
-
-    return use_http, config_path
-
-
-def main() -> None:
-    """Main entrypoint: starts the MCP server based on CLI args.
-
-    Supports:
-        --http          Start HTTP/SSE server instead of stdio
-        --config <path> Use this config file (replaces repo-level config.yaml)
-    """
-    use_http, config_path = _parse_args(sys.argv[1:])
-
-    if use_http:
-        config, _, _ = load_config(config_path)
-        host = config.mcp.http.host
-        port = config.mcp.http.port
-        run_http(host, port, config_path)
-    else:
-        run_stdio(config_path)
-
-
-if __name__ == "__main__":
-    main()
