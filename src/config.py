@@ -1,10 +1,20 @@
-"""Configuration loader with memory directory resolution and fallback."""
+"""Configuration loader with layered resolution and memory directory fallback.
+
+Config layers (lowest → highest priority, deep-merged):
+    1. Built-in defaults (Pydantic model defaults)
+    2. User-level config (~/.config/graph-rag/config.yaml or %APPDATA%/graph-rag/config.yaml)
+    3. Repo-level config (config.yaml found by walking up from cwd)
+    4. Explicit config (--config <path> or GRAPH_RAG_CONFIG env var; replaces layer 3)
+    5. Env vars (MEMORY_DIR, EMBEDDING_MODEL, LITELLM_*)
+    6. CLI args (handled by caller)
+"""
 
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
 from pydantic import BaseModel, Field
@@ -108,32 +118,129 @@ def resolve_memory_dir(configured: Optional[str], project_dir: Path) -> Path:
     return fallback.resolve()
 
 
-def _find_project_dir(start: Optional[Path] = None) -> Path:
-    """Return the project root directory (where config.yaml lives)."""
+def get_user_config_dir() -> Path:
+    """Return the user-level config directory for graph-rag.
+
+    Cross-platform:
+    - Windows: %APPDATA%/graph-rag/
+    - Linux/macOS: ~/.config/graph-rag/ (respects XDG_CONFIG_HOME)
+    """
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "graph-rag"
+
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "graph-rag"
+        return Path.home() / "AppData" / "Roaming" / "graph-rag"
+
+    return Path.home() / ".config" / "graph-rag"
+
+
+def _find_repo_config_dir(start: Optional[Path] = None) -> Optional[Path]:
+    """Return the project root directory (where config.yaml lives), or None.
+
+    Walks up from start (or cwd) looking for config.yaml or pyproject.toml.
+    """
     current = (start or Path.cwd()).resolve()
     for candidate in [current, *current.parents]:
-        if (candidate / "config.yaml").exists() or (candidate / "pyproject.toml").exists():
+        if (candidate / "config.yaml").exists():
             return candidate
-    return Path.cwd().resolve()
+    # Fall back to pyproject.toml only if no config.yaml found anywhere
+    current = (start or Path.cwd()).resolve()
+    for candidate in [current, *current.parents]:
+        if (candidate / "pyproject.toml").exists():
+            return candidate
+    return None
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge override into base.
+
+    - Nested dicts are merged recursively.
+    - Lists and scalars are replaced entirely (not concatenated).
+    - Returns a new dict; inputs are not mutated.
+    """
+    result = copy.deepcopy(base)
+    for key, val in override.items():
+        if key in result and isinstance(result[key], dict) and isinstance(val, dict):
+            result[key] = _deep_merge(result[key], val)
+        else:
+            result[key] = copy.deepcopy(val)
+    return result
+
+
+def find_config_files(explicit: Optional[str | Path] = None) -> list[Path]:
+    """Return ordered list of config file paths to load and merge.
+
+    Order (lowest → highest priority):
+    1. User-level config (~/.config/graph-rag/config.yaml or %APPDATA%)
+    2. Explicit config (from --config arg or GRAPH_RAG_CONFIG env var),
+       OR repo-level config (config.yaml found by walking up from cwd)
+
+    Only existing files are returned. If explicit is given, it replaces
+    the repo-level config (does not merge both).
+    """
+    files: list[Path] = []
+
+    # Layer 1: user-level config
+    user_cfg = get_user_config_dir() / "config.yaml"
+    if user_cfg.exists():
+        files.append(user_cfg)
+
+    # Layer 2: explicit OR repo-level (explicit replaces repo-level)
+    env_explicit = os.environ.get("GRAPH_RAG_CONFIG")
+    explicit_path = explicit or env_explicit
+    if explicit_path:
+        p = Path(os.path.expandvars(str(explicit_path))).expanduser()
+        if p.exists():
+            files.append(p)
+    else:
+        repo_dir = _find_repo_config_dir()
+        if repo_dir:
+            repo_cfg = repo_dir / "config.yaml"
+            if repo_cfg.exists():
+                files.append(repo_cfg)
+
+    return files
 
 
 def load_config(config_path: Optional[str | Path] = None) -> tuple[AppConfig, Path, Path]:
-    """Load configuration from YAML file and env overrides.
+    """Load configuration from layered YAML files and env overrides.
+
+    Args:
+        config_path: Explicit path to a config file. If given, this replaces
+            the repo-level config (user-level config is still merged underneath).
+            If None, GRAPH_RAG_CONFIG env var is checked, then repo-level
+            config.yaml is auto-discovered.
 
     Returns:
         Tuple of (config, resolved_project_dir, resolved_memory_dir).
+
+    The project_dir is the directory of the highest-priority config file
+    that was loaded (explicit > repo > user), or cwd if no config file found.
     """
-    project_dir = _find_project_dir(Path(config_path) if config_path else None)
+    config_files = find_config_files(config_path)
 
-    config_file = Path(config_path) if config_path else project_dir / "config.yaml"
-    raw: dict = {}
-    if config_file.exists():
-        with open(config_file, "r", encoding="utf-8") as f:
+    merged_raw: dict[str, Any] = {}
+    loaded_from_dir: Optional[Path] = None
+
+    for cfg_path in config_files:
+        with open(cfg_path, "r", encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
+        merged_raw = _deep_merge(merged_raw, raw)
+        loaded_from_dir = cfg_path.parent
 
-    config = AppConfig(**raw)
+    config = AppConfig(**merged_raw)
 
-    # Env overrides
+    # Determine project_dir: dir of highest-priority config file, or cwd
+    if loaded_from_dir:
+        project_dir = loaded_from_dir.resolve()
+    else:
+        project_dir = Path.cwd().resolve()
+
+    # Env overrides (highest priority after CLI)
     if env_mem := os.environ.get("MEMORY_DIR"):
         if env_mem.strip():
             config.storage.memory_dir = env_mem

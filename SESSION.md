@@ -166,6 +166,9 @@ python -m src.mcp.server
 
 # HTTP mode
 python -m src.mcp.server --http
+
+# With explicit config (instance-specific)
+python -m src.mcp.server --config D:/configs/instance-b.yaml
 ```
 
 ### 6. Add to OpenCode MCP config
@@ -180,16 +183,39 @@ python -m src.mcp.server --http
 }
 ```
 
-### 7. Override memory location
+### 7. Scaling: multiple instances (layered config)
+Config layers (lowest → highest priority, deep-merged):
+1. Built-in defaults (Pydantic models in `src/config.py`)
+2. User-level config (`~/.config/graph-rag/config.yaml` or `%APPDATA%/graph-rag/config.yaml`)
+3. Repo-level config (`<repo>/config.yaml`, auto-discovered by walking up from cwd)
+4. Explicit config (`--config <path>` or `GRAPH_RAG_CONFIG` env var; replaces layer 3)
+5. Env vars (`MEMORY_DIR`, `EMBEDDING_MODEL`, `LITELLM_*`)
+6. CLI args (highest)
+
 ```powershell
-# Via env var
-$env:MEMORY_DIR = "D:\my-rag-memory"
+# Instance A — repo config + memory in <repo>/memory/
 python -m src.cli ingest --source project-docs
 
-# Or via config.yaml
-# storage:
-#   memory_dir: "D:/my-rag-memory"
+# Instance B — same repo, different config + memory
+python -m src.cli --config D:/configs/instance-b.yaml ingest --source project-docs
+
+# Instance C — env-var driven
+$env:GRAPH_RAG_CONFIG = "D:/configs/instance-c.yaml"
+$env:MEMORY_DIR = "D:/memory-c"
+python -m src.cli ingest --source project-docs
+
+# Agent config pointing to instance B
+{
+  "mcpServers": {
+    "graph-rag-b": {
+      "command": "python",
+      "args": ["-m", "src.mcp.server", "--config", "D:/configs/instance-b.yaml"]
+    }
+  }
+}
 ```
+
+Nested dicts are merged recursively; lists (e.g. `sources.local`) are replaced entirely.
 
 ---
 

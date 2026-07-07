@@ -1,36 +1,67 @@
 """CLI for graph-rag: ingest, rebuild, serve, and search.
 
 Usage:
-    graph-rag ingest --source project-docs
-    graph-rag rebuild --source project-docs
-    graph-rag serve [--http]
-    graph-rag search "query text"
-    graph-rag stats
+    graph-rag [--config <path>] ingest --source project-docs
+    graph-rag [--config <path>] rebuild --source project-docs
+    graph-rag [--config <path>] serve [--http]
+    graph-rag [--config <path>] search "query text"
+    graph-rag [--config <path>] stats
 """
 
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from typing import Optional
 
 import typer
+from typer.core import TyperGroup
 
 from src.config import load_config
+
+
+class _State:
+    """Holds the global --config option value."""
+
+    config_path: Optional[str] = None
+
+
+def _config_callback(ctx: typer.Context, param: typer.CallbackParam, value: Optional[str]):
+    """Store the --config option in the Typer context state."""
+    _State.config_path = value
+    return value
+
 
 app = typer.Typer(help="graph-rag: documentation memory CLI")
 
 
+@app.callback()
+def main_callback(
+    config: Optional[str] = typer.Option(
+        None,
+        "--config", "-c",
+        help="Path to config file (replaces repo-level config.yaml). Also accepts $GRAPH_RAG_CONFIG.",
+        callback=_config_callback,
+        is_eager=True,
+    ),
+) -> None:
+    """graph-rag: documentation memory CLI with optional --config override."""
+    pass
+
+
+def _load():
+    """Load config using the global --config path if set."""
+    return load_config(_State.config_path)
+
+
 @app.command()
 def ingest(
-    source: str = typer.Option(..., help="Source name to ingest (must be in config.yaml)"),
+    source: str = typer.Option(..., help="Source name to ingest (must be in config)"),
     path: Optional[str] = typer.Option(None, help="Override source path"),
 ) -> None:
     """Ingest documents from a registered source."""
     from src.mcp.tools import ToolContext
 
-    config, project_dir, memory_dir = load_config()
+    config, project_dir, memory_dir = _load()
     ctx = ToolContext(config, project_dir, memory_dir)
 
     sources = {s.name: s for s in config.sources.local}
@@ -54,7 +85,7 @@ def rebuild(
     """Clear and reingest documents."""
     from src.mcp.tools import ToolContext, rebuild as rebuild_fn
 
-    config, project_dir, memory_dir = load_config()
+    config, project_dir, memory_dir = _load()
     ctx = ToolContext(config, project_dir, memory_dir)
     result = rebuild_fn(ctx, source)
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
@@ -68,12 +99,12 @@ def serve(
     from src.mcp.server import run_http, run_stdio
 
     if http:
-        config, _, _ = load_config()
+        config, _, _ = _load()
         typer.echo(f"Starting MCP HTTP server on {config.mcp.http.host}:{config.mcp.http.port}...")
-        run_http(config.mcp.http.host, config.mcp.http.port)
+        run_http(config.mcp.http.host, config.mcp.http.port, _State.config_path)
     else:
         typer.echo("Starting MCP stdio server...")
-        run_stdio()
+        run_stdio(_State.config_path)
 
 
 @app.command()
@@ -85,7 +116,7 @@ def search(
     """Search the documentation memory."""
     from src.mcp.tools import ToolContext, search_docs
 
-    config, project_dir, memory_dir = load_config()
+    config, project_dir, memory_dir = _load()
     ctx = ToolContext(config, project_dir, memory_dir)
     result = search_docs(ctx, query, top_k, mode)
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
@@ -96,7 +127,7 @@ def stats() -> None:
     """Show graph and vector store statistics."""
     from src.mcp.tools import ToolContext, graph_stats
 
-    config, project_dir, memory_dir = load_config()
+    config, project_dir, memory_dir = _load()
     ctx = ToolContext(config, project_dir, memory_dir)
     result = graph_stats(ctx)
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
@@ -107,7 +138,7 @@ def list_sources() -> None:
     """List all registered sources."""
     from src.mcp.tools import ToolContext, list_sources as ls_fn
 
-    config, project_dir, memory_dir = load_config()
+    config, project_dir, memory_dir = _load()
     ctx = ToolContext(config, project_dir, memory_dir)
     result = ls_fn(ctx)
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
@@ -120,7 +151,7 @@ def list_docs(
     """List all ingested documents."""
     from src.mcp.tools import ToolContext, list_docs as ld_fn
 
-    config, project_dir, memory_dir = load_config()
+    config, project_dir, memory_dir = _load()
     ctx = ToolContext(config, project_dir, memory_dir)
     result = ld_fn(ctx, source)
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
