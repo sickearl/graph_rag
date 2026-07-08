@@ -1,6 +1,6 @@
 """MCP server for graph-rag documentation memory.
 
-Exposes 8 tools via the Model Context Protocol. Supports both stdio
+Exposes 12 tools via the Model Context Protocol. Supports both stdio
 and HTTP/SSE transports.
 
 Server is started via the CLI:
@@ -42,7 +42,10 @@ def create_server(config_path: Optional[str] = None) -> tuple[FastMCP, ToolConte
             "Use search_docs to find relevant documentation chunks with citations. "
             "Use add_doc to ingest local files, fetch_doc for web URLs, "
             "list_sources/list_docs to browse the corpus, graph_stats for "
-            "store statistics, and rebuild to reingest."
+            "store statistics, and rebuild to reingest. "
+            "Use add_annotation to attach human-authored notes to entities, "
+            "list_annotations/get_annotations to browse them, and "
+            "resolve_annotation to fix stale links after a rebuild."
         ),
     )
 
@@ -149,6 +152,80 @@ def create_server(config_path: Optional[str] = None) -> tuple[FastMCP, ToolConte
         """
         src = source if source else None
         result = TOOL_REGISTRY["rebuild"](ctx, src)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
+    @server.tool()
+    def add_annotation(
+        text: str, about: str, entities: str = "", author: str = "user"
+    ) -> str:
+        """Add a human-authored annotation linked to graph entities.
+
+        Args:
+            text: The annotation content.
+            about: Context describing what the annotation is about.
+            entities: Comma-separated entity names to link directly (optional).
+            author: Author identifier (default "user").
+
+        Returns:
+            JSON string with annotation details.
+        """
+        ent_list = (
+            [e.strip() for e in entities.split(",") if e.strip()]
+            if entities
+            else None
+        )
+        result = TOOL_REGISTRY["add_annotation"](ctx, text, about, ent_list, author)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
+    @server.tool()
+    def list_annotations(status: str = "") -> str:
+        """List all annotations, optionally filtered by status.
+
+        Args:
+            status: Optional filter - "active", "stale", or "orphaned". Empty for all.
+
+        Returns:
+            JSON string with annotation list.
+        """
+        st = status if status else None
+        result = TOOL_REGISTRY["list_annotations"](ctx, st)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
+    @server.tool()
+    def get_annotations(entity: str) -> str:
+        """Get all annotations linked to a specific entity.
+
+        Args:
+            entity: Entity name to look up.
+
+        Returns:
+            JSON string with matching annotations.
+        """
+        result = TOOL_REGISTRY["get_annotations"](ctx, entity)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
+    @server.tool()
+    def resolve_annotation(
+        annotation_id: str, action: str, new_entities: str = ""
+    ) -> str:
+        """Resolve a stale annotation after rebuild reconciliation.
+
+        Args:
+            annotation_id: The annotation to resolve.
+            action: "relink", "keep_orphaned", or "delete".
+            new_entities: Comma-separated entity names (required for "relink").
+
+        Returns:
+            JSON string with resolution result.
+        """
+        ent_list = (
+            [e.strip() for e in new_entities.split(",") if e.strip()]
+            if new_entities
+            else None
+        )
+        result = TOOL_REGISTRY["resolve_annotation"](
+            ctx, annotation_id, action, ent_list
+        )
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     return server, ctx

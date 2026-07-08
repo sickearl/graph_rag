@@ -13,7 +13,7 @@ from typing import Any, Optional, Protocol
 import chromadb
 from chromadb.config import Settings as ChromaSettings
 
-from graph_rag.models import Chunk
+from graph_rag.models import Annotation, Chunk
 
 
 class EmbeddingBackend(Protocol):
@@ -201,6 +201,8 @@ class VectorStore:
                 "line_start": meta.get("line_start", 0),
                 "line_end": meta.get("line_end", 0),
                 "links": json.loads(meta.get("links", "[]")),
+                "type": meta.get("type", "chunk"),
+                "annotation_id": meta.get("annotation_id"),
             })
         return output
 
@@ -234,6 +236,46 @@ class VectorStore:
         count = len(results["ids"])
         self._collection.delete(ids=results["ids"])
         return count
+
+    def add_annotation(self, annotation: Annotation) -> bool:
+        """Embed and store an annotation as a searchable vector entry.
+
+        Annotations are stored with metadata type='annotation' so they
+        can be distinguished from document chunks in search results.
+        """
+        embedding = self._embed([annotation.text])[0]
+        annotation_id = f"ann_{annotation.annotation_id}"
+
+        existing = self._collection.get(ids=[annotation_id])
+        if existing and existing["ids"]:
+            self._collection.delete(ids=[annotation_id])
+
+        self._collection.add(
+            ids=[annotation_id],
+            documents=[annotation.text],
+            embeddings=[embedding],
+            metadatas=[{
+                "type": "annotation",
+                "annotation_id": annotation.annotation_id,
+                "author": annotation.author,
+                "about": annotation.about,
+                "source_path": f"annotation:{annotation.annotation_id}",
+                "heading_path": json.dumps(["annotation"], ensure_ascii=False),
+                "line_start": 0,
+                "line_end": 0,
+                "links": json.dumps([], ensure_ascii=False),
+            }],
+        )
+        return True
+
+    def delete_annotation(self, annotation_id: str) -> bool:
+        """Delete an annotation from the vector store."""
+        full_id = f"ann_{annotation_id}"
+        existing = self._collection.get(ids=[full_id])
+        if existing and existing["ids"]:
+            self._collection.delete(ids=[full_id])
+            return True
+        return False
 
     def count(self) -> int:
         return self._collection.count()

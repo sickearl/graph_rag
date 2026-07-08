@@ -103,3 +103,108 @@ class SearchResult:
     score: float
     citation: str
     related: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Annotation:
+    """A human-authored annotation linked to graph entities.
+
+    Created when a user tells the LLM 'about X, annotate that Y'.
+    The LLM extracts entities/relations from the annotation text and
+    links the annotation to existing or newly-extracted entities.
+    """
+
+    annotation_id: str
+    text: str
+    about: str
+    author: str
+    target_entities: list[str] = field(default_factory=list)
+    extracted_entities: list[Entity] = field(default_factory=list)
+    extracted_relations: list[Relation] = field(default_factory=list)
+    created_at: str = ""
+    status: str = "active"  # "active" | "stale" | "orphaned"
+
+    @classmethod
+    def create(
+        cls,
+        text: str,
+        about: str,
+        author: str = "user",
+        target_entities: Optional[list[str]] = None,
+        extracted_entities: Optional[list[Entity]] = None,
+        extracted_relations: Optional[list[Relation]] = None,
+        created_at: str = "",
+    ) -> "Annotation":
+        annotation_id = _hash_id(text, about, author, created_at)
+        return cls(
+            annotation_id=annotation_id,
+            text=text,
+            about=about,
+            author=author,
+            target_entities=target_entities or [],
+            extracted_entities=extracted_entities or [],
+            extracted_relations=extracted_relations or [],
+            created_at=created_at,
+            status="active",
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "annotation_id": self.annotation_id,
+            "text": self.text,
+            "about": self.about,
+            "author": self.author,
+            "target_entities": list(self.target_entities),
+            "extracted_entities": [
+                {
+                    "name": e.name,
+                    "type": e.type,
+                    "description": e.description,
+                    "source_chunks": list(e.source_chunks),
+                }
+                for e in self.extracted_entities
+            ],
+            "extracted_relations": [
+                {
+                    "source": r.source,
+                    "target": r.target,
+                    "type": r.type,
+                    "source_chunks": list(r.source_chunks),
+                }
+                for r in self.extracted_relations
+            ],
+            "created_at": self.created_at,
+            "status": self.status,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Annotation":
+        extracted_entities = [
+            Entity(
+                name=e.get("name", ""),
+                type=e.get("type", "concept"),
+                description=e.get("description", ""),
+                source_chunks=e.get("source_chunks", []),
+            )
+            for e in data.get("extracted_entities", [])
+        ]
+        extracted_relations = [
+            Relation(
+                source=r.get("source", ""),
+                target=r.get("target", ""),
+                type=r.get("type", "references"),
+                source_chunks=r.get("source_chunks", []),
+            )
+            for r in data.get("extracted_relations", [])
+        ]
+        return cls(
+            annotation_id=data["annotation_id"],
+            text=data["text"],
+            about=data.get("about", ""),
+            author=data.get("author", "user"),
+            target_entities=data.get("target_entities", []),
+            extracted_entities=extracted_entities,
+            extracted_relations=extracted_relations,
+            created_at=data.get("created_at", ""),
+            status=data.get("status", "active"),
+        )

@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 import networkx as nx
 
-from graph_rag.models import Chunk, Entity, Relation
+from graph_rag.models import Annotation, Chunk, Entity, Relation
 
 
 class GraphStore:
@@ -187,6 +187,62 @@ class GraphStore:
     def delete_chunk(self, chunk_id: str) -> None:
         if chunk_id in self._graph:
             self._graph.remove_node(chunk_id)
+
+    # -- Annotation nodes --
+
+    def add_annotation_node(self, annotation: Annotation) -> None:
+        """Add an annotation node to the graph."""
+        self._graph.add_node(
+            annotation.annotation_id,
+            node_type="annotation",
+            text=annotation.text,
+            about=annotation.about,
+            author=annotation.author,
+            created_at=annotation.created_at,
+        )
+
+    def link_annotation_to_entity(
+        self, annotation_id: str, entity_name: str, link_type: str = "annotates"
+    ) -> None:
+        """Create an edge from an annotation to an entity.
+
+        link_type is "annotates" for target entities (what the annotation
+        is about) or "mentions" for entities extracted from the annotation
+        text.
+        """
+        self._graph.add_edge(
+            annotation_id,
+            entity_name,
+            edge_type=link_type,
+        )
+
+    def get_annotations_for_entity(self, entity_name: str) -> list[str]:
+        """Return annotation_ids that annotate the given entity."""
+        if entity_name not in self._graph:
+            return []
+        return [
+            n for n, _ in self._graph.in_edges(entity_name)
+            if self._graph.nodes[n].get("node_type") == "annotation"
+            and self._graph.edges[n, entity_name, 0].get("edge_type") == "annotates"
+        ]
+
+    def remove_annotation_node(self, annotation_id: str) -> None:
+        """Remove an annotation node and all its edges from the graph."""
+        if annotation_id in self._graph:
+            self._graph.remove_node(annotation_id)
+
+    def annotation_count(self) -> int:
+        return sum(
+            1 for _, d in self._graph.nodes(data=True)
+            if d.get("node_type") == "annotation"
+        )
+
+    def get_all_entity_names(self) -> list[str]:
+        """Return names of all entity nodes in the graph."""
+        return [
+            n for n, d in self._graph.nodes(data=True)
+            if d.get("node_type") == "entity"
+        ]
 
     def clear(self) -> None:
         self._graph.clear()

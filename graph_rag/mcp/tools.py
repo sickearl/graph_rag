@@ -21,12 +21,15 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from graph_rag.config import AppConfig
+from graph_rag.ingest.annotator import Annotator
 from graph_rag.ingest.chunker import StructureAwareChunker
 from graph_rag.ingest.entity_extractor import EntityExtractor
 from graph_rag.ingest.parser import detect_source_type, parse_file
+from graph_rag.ingest.reconciler import AnnotationReconciler
 from graph_rag.ingest.references import ReferenceExtractor
-from graph_rag.models import DocNode
+from graph_rag.models import Annotation, DocNode
 from graph_rag.retrieval.hybrid import HybridRetriever
+from graph_rag.store.annotation_store import AnnotationStore
 from graph_rag.store.graph_store import GraphStore
 from graph_rag.store.registry import Registry
 from graph_rag.store.vector_store import VectorStore
@@ -49,6 +52,9 @@ class ToolContext:
         self._retriever: Optional[HybridRetriever] = None
         self._chunker: Optional[StructureAwareChunker] = None
         self._entity_extractor: Optional[EntityExtractor] = None
+        self._annotation_store: Optional[AnnotationStore] = None
+        self._annotator: Optional[Annotator] = None
+        self._reconciler: Optional[AnnotationReconciler] = None
 
     @property
     def vector_store(self) -> VectorStore:
@@ -101,6 +107,36 @@ class ToolContext:
                 timeout=llm_cfg.timeout,
             )
         return self._entity_extractor
+
+    @property
+    def annotation_store(self) -> AnnotationStore:
+        if self._annotation_store is None:
+            self._annotation_store = AnnotationStore(
+                annotations_path=self.config.storage.annotations_path,
+            )
+        return self._annotation_store
+
+    @property
+    def annotator(self) -> Annotator:
+        if self._annotator is None:
+            llm_cfg = self.config.llm
+            self._annotator = Annotator(
+                graph_store=self.graph_store,
+                provider=llm_cfg.provider,
+                model=llm_cfg.model,
+                api_key=llm_cfg.api_key,
+                base_url=llm_cfg.base_url,
+                timeout=llm_cfg.timeout,
+            )
+        return self._annotator
+
+    @property
+    def reconciler(self) -> AnnotationReconciler:
+        if self._reconciler is None:
+            self._reconciler = AnnotationReconciler(
+                threshold=self.config.annotations.relink_threshold,
+            )
+        return self._reconciler
 
     @property
     def retriever(self) -> HybridRetriever:
@@ -196,6 +232,31 @@ class ToolContext:
             "entities_extracted": ent_count,
             "relations_extracted": rel_count,
         }
+
+    def _reconcile_annotations(self) -> dict:
+        """Reconcile annotations against the rebuilt graph.
+
+        Auto-relinks high-confidence fuzzy matches, flags stale ones.
+        Returns the reconciliation report as a dict.
+        """
+        if self.annotation_store.count() == 0:
+            return {
+                "annotations_total": 0,
+                "annotations_valid": 0,
+                "annotations_auto_relinked": 0,
+                "annotations_stale": 0,
+                "annotations_orphaned": 0,
+                "stale_details": [],
+                "auto_relinked": [],
+            }
+
+        report = self.reconciler.reconcile(
+            annotation_store=self.annotation_store,
+            graph_store=self.graph_store,
+        )
+        self.annotation_store.save()
+        self.graph_store.save()
+        return report.to_dict()
 
 
 def search_docs(ctx: ToolContext, query: str, top_k: int = 5, mode: str = "hybrid") -> dict:
@@ -407,6 +468,7 @@ def graph_stats(ctx: ToolContext) -> dict:
             "edges": gs.edge_count(),
             "chunks": gs.chunk_count(),
             "entities": gs.entity_count(),
+            "annotations": gs.annotation_count(),
         },
         "vector_store": {
             "chunks": ctx.vector_store.count(),
@@ -415,17 +477,23 @@ def graph_stats(ctx: ToolContext) -> dict:
             "sources": len(ctx.registry.list_sources()),
             "documents": ctx.registry.doc_count(),
         },
+        "annotations": {
+            "total": ctx.annotation_store.count(),
+        },
     }
 
 
 def rebuild(ctx: ToolContext, source: Optional[str] = None) -> dict:
     """Clear and reingest documents from registered sources.
 
+    After re-ingest, annotations are reconciled: high-confidence fuzzy
+    matches are auto-relinked, stale ones are flagged for resolution.
+
     Args:
         source: Optional source name to rebuild. If None, rebuilds all.
 
     Returns:
-        Dict with rebuild summary.
+        Dict with rebuild summary and annotation reconciliation report.
     """
     if source is None:
         ctx.vector_store.clear()
@@ -446,10 +514,225 @@ def rebuild(ctx: ToolContext, source: Optional[str] = None) -> dict:
         result = ctx._ingest_path(src["path"], src["name"], src["glob"])
         results.append(result)
 
+    reconciliation = ctx._reconcile_annotations()
+
     return {
         "rebuilt_sources": len(results),
         "results": results,
+        "reconciliation": reconciliation,
     }
+
+
+def add_annotation(
+    ctx: ToolContext,
+    text: str,
+    about: str,
+    entities: Optional[list[str]] = None,
+    author: str = "user",
+) -> dict:
+    """Add a human-authored annotation linked to graph entities.
+
+    The annotation text is embedded for vector search and linked to
+    entities in the graph. If 'entities' is provided, they are used
+    directly (fast path, no LLM call). Otherwise, the LLM interprets
+    the 'about' context to determine target entities and extracts
+    new entities/relations from the annotation text.
+
+    Args:
+        text: The annotation content.
+        about: Context describing what the annotation is about.
+        entities: Optional explicit entity names to link to.
+        author: Author identifier (default: "user").
+
+    Returns:
+        Dict with annotation_id, target_entities, extracted entities/relations.
+    """
+    from graph_rag.store.annotation_store import AnnotationStore as _AS
+
+    created_at = _AS.now_iso()
+
+    entities_extracted, relations_extracted, target_entities = ctx.annotator.interpret(
+        text=text,
+        about=about,
+        explicit_targets=entities,
+    )
+
+    for entity in entities_extracted:
+        ctx.graph_store.add_entity(entity)
+
+    for relation in relations_extracted:
+        ctx.graph_store.add_relation(relation)
+
+    annotation = Annotation.create(
+        text=text,
+        about=about,
+        author=author,
+        target_entities=target_entities,
+        extracted_entities=entities_extracted,
+        extracted_relations=relations_extracted,
+        created_at=created_at,
+    )
+
+    ctx.annotation_store.add(annotation)
+    ctx.annotation_store.save()
+
+    ctx.graph_store.add_annotation_node(annotation)
+    for target in target_entities:
+        ctx.graph_store.link_annotation_to_entity(
+            annotation.annotation_id, target, "annotates"
+        )
+    for entity in entities_extracted:
+        ctx.graph_store.link_annotation_to_entity(
+            annotation.annotation_id, entity.name, "mentions"
+        )
+    ctx.graph_store.save()
+
+    ctx.vector_store.add_annotation(annotation)
+
+    return {
+        "annotation_id": annotation.annotation_id,
+        "text": text,
+        "about": about,
+        "author": author,
+        "target_entities": target_entities,
+        "extracted_entities": [
+            {"name": e.name, "type": e.type, "description": e.description}
+            for e in entities_extracted
+        ],
+        "extracted_relations": [
+            {"source": r.source, "target": r.target, "type": r.type}
+            for r in relations_extracted
+        ],
+        "status": "active",
+    }
+
+
+def list_annotations(
+    ctx: ToolContext, status: Optional[str] = None
+) -> dict:
+    """List all annotations, optionally filtered by status.
+
+    Args:
+        status: Optional filter - "active", "stale", or "orphaned".
+
+    Returns:
+        Dict with annotation_count and annotations list.
+    """
+    annotations = ctx.annotation_store.list_all(status=status)
+    return {
+        "annotation_count": len(annotations),
+        "annotations": [
+            {
+                "annotation_id": ann.annotation_id,
+                "text": ann.text,
+                "about": ann.about,
+                "author": ann.author,
+                "target_entities": ann.target_entities,
+                "created_at": ann.created_at,
+                "status": ann.status,
+            }
+            for ann in annotations
+        ],
+    }
+
+
+def get_annotations(ctx: ToolContext, entity: str) -> dict:
+    """Get all annotations linked to a specific entity.
+
+    Args:
+        entity: Entity name to look up.
+
+    Returns:
+        Dict with entity name and matching annotations.
+    """
+    annotations = ctx.annotation_store.get_by_entity(entity)
+    return {
+        "entity": entity,
+        "annotation_count": len(annotations),
+        "annotations": [
+            {
+                "annotation_id": ann.annotation_id,
+                "text": ann.text,
+                "about": ann.about,
+                "author": ann.author,
+                "target_entities": ann.target_entities,
+                "created_at": ann.created_at,
+                "status": ann.status,
+            }
+            for ann in annotations
+        ],
+    }
+
+
+def resolve_annotation(
+    ctx: ToolContext,
+    annotation_id: str,
+    action: str,
+    new_entities: Optional[list[str]] = None,
+) -> dict:
+    """Resolve a stale annotation after rebuild reconciliation.
+
+    Args:
+        annotation_id: The annotation to resolve.
+        action: "relink" | "keep_orphaned" | "delete".
+        new_entities: Required for "relink" - entity names to link to.
+
+    Returns:
+        Dict with resolution result.
+    """
+    ann = ctx.annotation_store.get(annotation_id)
+    if ann is None:
+        return {"error": f"Annotation not found: {annotation_id}"}
+
+    previous_entities = list(ann.target_entities)
+
+    if action == "delete":
+        ctx.annotation_store.delete(annotation_id)
+        ctx.annotation_store.save()
+        ctx.graph_store.remove_annotation_node(annotation_id)
+        ctx.graph_store.save()
+        ctx.vector_store.delete_annotation(annotation_id)
+        return {
+            "annotation_id": annotation_id,
+            "action": "delete",
+            "previous_entities": previous_entities,
+            "status": "deleted",
+        }
+
+    if action == "keep_orphaned":
+        ctx.annotation_store.update_status(annotation_id, "orphaned")
+        ctx.annotation_store.save()
+        return {
+            "annotation_id": annotation_id,
+            "action": "keep_orphaned",
+            "previous_entities": previous_entities,
+            "status": "orphaned",
+        }
+
+    if action == "relink":
+        if not new_entities:
+            return {"error": "new_entities required for relink action"}
+        ctx.annotation_store.update_target_entities(annotation_id, new_entities)
+        ctx.annotation_store.update_status(annotation_id, "active")
+        ctx.annotation_store.save()
+
+        ctx.graph_store.remove_annotation_node(annotation_id)
+        ctx.graph_store.add_annotation_node(ann)
+        for target in new_entities:
+            ctx.graph_store.link_annotation_to_entity(
+                annotation_id, target, "annotates"
+            )
+        ctx.graph_store.save()
+
+        return {
+            "annotation_id": annotation_id,
+            "action": "relink",
+            "previous_entities": previous_entities,
+            "new_entities": new_entities,
+            "status": "active",
+        }
+
+    return {"error": f"Unknown action: {action}. Use 'relink', 'keep_orphaned', or 'delete'."}
 
 
 TOOL_REGISTRY = {
@@ -461,4 +744,8 @@ TOOL_REGISTRY = {
     "list_docs": list_docs,
     "graph_stats": graph_stats,
     "rebuild": rebuild,
+    "add_annotation": add_annotation,
+    "list_annotations": list_annotations,
+    "get_annotations": get_annotations,
+    "resolve_annotation": resolve_annotation,
 }

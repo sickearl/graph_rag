@@ -4,9 +4,39 @@ import json
 from pathlib import Path
 
 from graph_rag.config import load_config
+from graph_rag.ingest.annotator import Annotator
 from graph_rag.ingest.entity_extractor import EntityExtractor
-from graph_rag.mcp.tools import ToolContext, search_docs, add_doc, graph_stats, list_sources, list_docs
+from graph_rag.mcp.tools import (
+    ToolContext,
+    search_docs,
+    add_doc,
+    add_annotation,
+    list_annotations,
+    get_annotations,
+    resolve_annotation,
+    graph_stats,
+    list_sources,
+    list_docs,
+    rebuild,
+)
 from tests.conftest import mock_llm_callable, SAMPLE_MARKDOWN
+
+
+MOCK_ANNOTATION_RESPONSE = """```json
+{
+  "entities": [
+    {"name": "Port 8766", "type": "config", "description": "Production port"}
+  ],
+  "relations": [
+    {"source": "OIDC", "target": "Port 8766", "type": "configures"}
+  ],
+  "target_entities": ["OIDC"]
+}
+```"""
+
+
+def mock_annotation_llm(system_prompt: str, user_prompt: str) -> str:
+    return MOCK_ANNOTATION_RESPONSE
 
 
 class TestMcpTools:
@@ -213,6 +243,289 @@ class TestMcpTools:
         assert result["chunks_created"] > 0
         assert result["entities_extracted"] == 0
         assert result["relations_extracted"] == 0
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def _make_ctx_with_annotator(self, tmp_dir):
+        """Create a ToolContext with mock annotator."""
+        ctx = self._make_ctx(tmp_dir)
+        ctx._annotator = Annotator(
+            ctx.graph_store, llm_callable=mock_annotation_llm
+        )
+        return ctx
+
+    def test_add_annotation_with_explicit_entities(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        #endregion
+
+        #region Act
+        result = add_annotation(
+            ctx,
+            text="OIDC must use HTTPS in production",
+            about="OIDC",
+            entities=["OIDC"],
+        )
+        #endregion
+
+        #region Assert
+        assert "annotation_id" in result
+        assert result["text"] == "OIDC must use HTTPS in production"
+        assert result["status"] == "active"
+        assert result["target_entities"] == ["OIDC"]
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_add_annotation_with_llm_resolution(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        #endregion
+
+        #region Act
+        result = add_annotation(
+            ctx,
+            text="Must configure port 8766 for production",
+            about="OIDC configuration",
+        )
+        #endregion
+
+        #region Assert
+        assert "annotation_id" in result
+        assert result["status"] == "active"
+        assert "OIDC" in result["target_entities"]
+        assert len(result["extracted_entities"]) >= 1
+        assert any(
+            e["name"] == "Port 8766" for e in result["extracted_entities"]
+        )
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_list_annotations(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        add_annotation(ctx, "Note 1", "OIDC", entities=["OIDC"])
+        add_annotation(ctx, "Note 2", "JWT", entities=["JWT"])
+        #endregion
+
+        #region Act
+        result = list_annotations(ctx)
+        #endregion
+
+        #region Assert
+        assert result["annotation_count"] == 2
+        texts = {a["text"] for a in result["annotations"]}
+        assert "Note 1" in texts
+        assert "Note 2" in texts
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_list_annotations_with_status_filter(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        add_annotation(ctx, "Active note", "OIDC", entities=["OIDC"])
+        #endregion
+
+        #region Act
+        active = list_annotations(ctx, status="active")
+        stale = list_annotations(ctx, status="stale")
+        #endregion
+
+        #region Assert
+        assert active["annotation_count"] == 1
+        assert stale["annotation_count"] == 0
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_get_annotations_for_entity(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        add_annotation(ctx, "About OIDC", "OIDC", entities=["OIDC"])
+        add_annotation(ctx, "About JWT", "JWT", entities=["JWT"])
+        #endregion
+
+        #region Act
+        result = get_annotations(ctx, "OIDC")
+        #endregion
+
+        #region Assert
+        assert result["entity"] == "OIDC"
+        assert result["annotation_count"] == 1
+        assert result["annotations"][0]["text"] == "About OIDC"
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_resolve_annotation_delete(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        ann_result = add_annotation(ctx, "To delete", "OIDC", entities=["OIDC"])
+        ann_id = ann_result["annotation_id"]
+        #endregion
+
+        #region Act
+        result = resolve_annotation(ctx, ann_id, "delete")
+        #endregion
+
+        #region Assert
+        assert result["status"] == "deleted"
+        assert ctx.annotation_store.get(ann_id) is None
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_resolve_annotation_relink(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        ann_result = add_annotation(ctx, "Note", "OIDC", entities=["OIDC"])
+        ann_id = ann_result["annotation_id"]
+        #endregion
+
+        #region Act
+        result = resolve_annotation(ctx, ann_id, "relink", ["JWT"])
+        #endregion
+
+        #region Assert
+        assert result["status"] == "active"
+        assert result["new_entities"] == ["JWT"]
+        ann = ctx.annotation_store.get(ann_id)
+        assert ann.target_entities == ["JWT"]
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_resolve_annotation_keep_orphaned(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        ann_result = add_annotation(ctx, "Orphan", "OIDC", entities=["OIDC"])
+        ann_id = ann_result["annotation_id"]
+        #endregion
+
+        #region Act
+        result = resolve_annotation(ctx, ann_id, "keep_orphaned")
+        #endregion
+
+        #region Assert
+        assert result["status"] == "orphaned"
+        ann = ctx.annotation_store.get(ann_id)
+        assert ann.status == "orphaned"
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_annotation_appears_in_vector_search(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        add_annotation(
+            ctx,
+            text="The OIDC server must run on port 8766 in production",
+            about="OIDC",
+            entities=["OIDC"],
+        )
+        #endregion
+
+        #region Act
+        result = search_docs(ctx, "port 8766 production", top_k=10)
+        #endregion
+
+        #region Assert
+        assert result["result_count"] > 0
+        contents = [r["content"] for r in result["results"]]
+        assert any("port 8766" in c.lower() for c in contents)
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_graph_stats_includes_annotations(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        add_annotation(ctx, "Test annotation", "OIDC", entities=["OIDC"])
+        #endregion
+
+        #region Act
+        result = graph_stats(ctx)
+        #endregion
+
+        #region Assert
+        assert "annotations" in result
+        assert result["annotations"]["total"] == 1
+        assert result["graph"]["annotations"] == 1
+        #endregion
+
+        #region Cleanup
+        self._cleanup_ctx(ctx)
+        #endregion
+
+    def test_rebuild_includes_reconciliation(self, tmp_dir):
+        #region Arrange
+        ctx = self._make_ctx_with_annotator(tmp_dir)
+        doc_path = tmp_dir / "test.md"
+        doc_path.write_text(SAMPLE_MARKDOWN, encoding="utf-8")
+        add_doc(ctx, str(doc_path), source_name="test")
+        add_annotation(ctx, "Note about OIDC", "OIDC", entities=["OIDC"])
+        #endregion
+
+        #region Act
+        result = rebuild(ctx)
+        #endregion
+
+        #region Assert
+        assert "reconciliation" in result
+        assert result["reconciliation"]["annotations_total"] >= 1
         #endregion
 
         #region Cleanup

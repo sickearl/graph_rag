@@ -157,5 +157,75 @@ def list_docs(
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+@app.command()
+def reconcile() -> None:
+    """Interactively resolve stale annotations after a rebuild.
+
+    Checks all annotations with status 'stale' or 'orphaned' and prompts
+    for each: relink to a suggested entity, keep orphaned, or delete.
+    """
+    from graph_rag.mcp.tools import ToolContext, resolve_annotation as resolve_fn
+    from graph_rag.ingest.reconciler import AnnotationReconciler
+
+    config, project_dir, memory_dir = _load()
+    ctx = ToolContext(config, project_dir, memory_dir)
+
+    report = ctx._reconcile_annotations()
+
+    stale = report.get("stale_details", [])
+    if not stale:
+        typer.echo("No stale annotations to reconcile.")
+        return
+
+    typer.echo(f"\nFound {len(stale)} stale annotation(s):\n")
+
+    for i, detail in enumerate(stale, 1):
+        ann_id = detail["annotation_id"]
+        typer.echo(f"[{i}/{len(stale)}] \"{detail['text']}\"")
+        typer.echo(f"  About: {detail['about']}")
+        typer.echo(f"  Missing entities: {', '.join(detail['missing_entities'])}")
+
+        suggestions = detail.get("suggested_matches", [])
+        if suggestions:
+            for s in suggestions:
+                if s.get("suggested"):
+                    typer.echo(
+                        f"  Suggested: \"{s['suggested']}\" "
+                        f"(confidence: {s['confidence']})"
+                    )
+                else:
+                    typer.echo("  No suggested match found.")
+
+        typer.echo()
+        typer.echo("  [r]elink  [k]eep orphaned  [d]elete  [s]kip")
+        choice = typer.prompt("  Choice", default="s", show_default=True)
+        choice = choice.strip().lower()
+
+        if choice == "r":
+            suggested_name = None
+            for s in suggestions:
+                if s.get("suggested"):
+                    suggested_name = s["suggested"]
+                    break
+
+            if suggested_name:
+                entity_name = typer.prompt(
+                    "  Relink to entity", default=suggested_name
+                )
+            else:
+                entity_name = typer.prompt("  Relink to entity")
+
+            result = resolve_fn(ctx, ann_id, "relink", [entity_name])
+            typer.echo(f"  → {result.get('status', 'done')}\n")
+        elif choice == "d":
+            result = resolve_fn(ctx, ann_id, "delete")
+            typer.echo(f"  → {result.get('status', 'done')}\n")
+        elif choice == "k":
+            result = resolve_fn(ctx, ann_id, "keep_orphaned")
+            typer.echo(f"  → {result.get('status', 'done')}\n")
+        else:
+            typer.echo("  → skipped\n")
+
+
 if __name__ == "__main__":
     app()

@@ -41,6 +41,7 @@ class StorageConfig(BaseModel):
     chroma_path: Optional[str] = None
     graph_path: Optional[str] = None
     registry_path: Optional[str] = None
+    annotations_path: Optional[str] = None
 
 
 class ChunkingConfig(BaseModel):
@@ -59,6 +60,10 @@ class RetrievalConfig(BaseModel):
 class ExtractionConfig(BaseModel):
     enabled: bool = True
     fail_gracefully: bool = True
+
+
+class AnnotationConfig(BaseModel):
+    relink_threshold: float = 0.85
 
 
 class HttpConfig(BaseModel):
@@ -89,6 +94,7 @@ class AppConfig(BaseModel):
     chunking: ChunkingConfig = ChunkingConfig()
     retrieval: RetrievalConfig = RetrievalConfig()
     extraction: ExtractionConfig = ExtractionConfig()
+    annotations: AnnotationConfig = AnnotationConfig()
     mcp: McpConfig = McpConfig()
     sources: SourcesConfig = SourcesConfig()
 
@@ -286,5 +292,7 @@ def load_config(config_path: Optional[str | Path] = None) -> tuple[AppConfig, Pa
         config.storage.graph_path = str(memory_dir / "graph.json")
     if config.storage.registry_path is None:
         config.storage.registry_path = str(memory_dir / "registry.db")
+    if config.storage.annotations_path is None:
+        config.storage.annotations_path = str(memory_dir / "annotations.json")
 
     return config, project_dir, memory_dir
