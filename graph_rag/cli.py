@@ -70,8 +70,8 @@ def ingest(
         raise typer.Exit(1)
 
     src = sources[source]
-    src_path = path or graph_rag.path
-    glob_pattern = graph_rag.glob
+    src_path = path or src.path
+    glob_pattern = src.glob
 
     ctx.registry.register_source(source, src_path, glob_pattern, source_type="local")
     result = ctx._ingest_path(src_path, source, glob_pattern)
