@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -190,15 +191,26 @@ class ToolContext:
         all_chunks = []
         docs_ingested = 0
         total_chunks = 0
+        failures: list[dict] = []
 
         for fp in files:
-            doc = parse_file(fp, source_name)
-            if doc is None:
+            try:
+                doc = parse_file(fp, source_name)
+                if doc is None:
+                    msg = f"[PARSE_ERROR] {fp.name} — unsupported or empty format"
+                    print(f"{datetime.now():%H:%M:%S} {msg}")
+                    failures.append({"file": str(fp), "error": "parse returned None"})
+                    continue
+                chunks_added = self._ingest_doc(doc, source_name)
+                all_chunks.extend(self.chunker.chunk(doc))
+                docs_ingested += 1
+                total_chunks += chunks_added
+                print(f"{datetime.now():%H:%M:%S} [OK] {fp.name} — chunks={chunks_added}")
+            except Exception as e:
+                msg = f"[INGEST_ERROR] {fp.name} — {e}"
+                print(f"{datetime.now():%H:%M:%S} {msg}")
+                failures.append({"file": str(fp), "error": str(e)})
                 continue
-            chunks_added = self._ingest_doc(doc, source_name)
-            all_chunks.extend(self.chunker.chunk(doc))
-            docs_ingested += 1
-            total_chunks += chunks_added
 
         if all_chunks:
             ref_ext = ReferenceExtractor(self.graph_store)
@@ -223,6 +235,10 @@ class ToolContext:
         self.graph_store.save()
         self.registry.update_source_ingested(source_name, docs_ingested)
 
+        failed = len(failures)
+        skipped = len(files) - docs_ingested - failed
+        print(f"{datetime.now():%H:%M:%S} Summary: {docs_ingested} ingested, {failed} failed, {skipped} skipped")
+
         return {
             "source": source_name,
             "files_found": len(files),
@@ -231,6 +247,7 @@ class ToolContext:
             "reference_edges": ref_edges,
             "entities_extracted": ent_count,
             "relations_extracted": rel_count,
+            "failures": failures,
         }
 
     def _reconcile_annotations(self) -> dict:
