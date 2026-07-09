@@ -1,9 +1,10 @@
 """CLI for graph-rag: ingest, rebuild, serve, and search.
 
 Usage:
+    graph-rag [--config <path>]                        # stdio server (default)
+    graph-rag [--config <path>] serve                  # HTTP server
     graph-rag [--config <path>] ingest --source project-docs
     graph-rag [--config <path>] rebuild --source project-docs
-    graph-rag [--config <path>] serve [--http]
     graph-rag [--config <path>] search "query text"
     graph-rag [--config <path>] stats
 """
@@ -31,11 +32,12 @@ def _config_callback(ctx: typer.Context, param: typer.CallbackParam, value: Opti
     return value
 
 
-app = typer.Typer(help="graph-rag: documentation memory CLI")
+app = typer.Typer(help="graph-rag: documentation memory CLI", invoke_without_command=True)
 
 
 @app.callback()
 def main_callback(
+    ctx: typer.Context,
     config: Optional[str] = typer.Option(
         None,
         "--config", "-c",
@@ -44,8 +46,16 @@ def main_callback(
         is_eager=True,
     ),
 ) -> None:
-    """graph-rag: documentation memory CLI with optional --config override."""
-    pass
+    """graph-rag: documentation memory CLI with optional --config override.
+
+    With no subcommand, starts the MCP stdio server. Use `serve` to start
+    the HTTP server instead.
+    """
+    if ctx.invoked_subcommand is None:
+        from graph_rag.mcp.server import run_stdio
+
+        typer.echo("Starting MCP stdio server...")
+        run_stdio(_State.config_path)
 
 
 def _load():
@@ -92,19 +102,13 @@ def rebuild(
 
 
 @app.command()
-def serve(
-    http: bool = typer.Option(False, "--http", help="Start HTTP server instead of stdio"),
-) -> None:
-    """Start the MCP server (stdio by default, or HTTP with --http)."""
-    from graph_rag.mcp.server import run_http, run_stdio
+def serve() -> None:
+    """Start the MCP HTTP server."""
+    from graph_rag.mcp.server import run_http
 
-    if http:
-        config, _, _ = _load()
-        typer.echo(f"Starting MCP HTTP server on {config.mcp.http.host}:{config.mcp.http.port}...")
-        run_http(config.mcp.http.host, config.mcp.http.port, _State.config_path)
-    else:
-        typer.echo("Starting MCP stdio server...")
-        run_stdio(_State.config_path)
+    config, _, _ = _load()
+    typer.echo(f"Starting MCP HTTP server on {config.mcp.http.host}:{config.mcp.http.port}...")
+    run_http(config.mcp.http.host, config.mcp.http.port, _State.config_path)
 
 
 @app.command()
