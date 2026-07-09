@@ -18,7 +18,10 @@ pip install -e ".[dev]"
 # Ingest local docs
 graph-rag ingest --source project-docs
 
-# Start MCP server (stdio + HTTP on 127.0.0.1:8765)
+# Start MCP stdio server (default)
+graph-rag
+
+# Start MCP HTTP server (on configured host:port)
 graph-rag serve
 ```
 
