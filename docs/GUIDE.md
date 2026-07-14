@@ -1,0 +1,758 @@
+# graph-rag Guide
+
+Graph-based RAG documentation memory with hybrid vector + graph retrieval,
+structure-aware chunking, LLM-based entity extraction, and an MCP server
+interface for LLM clients.
+
+---
+
+## Table of Contents
+
+1. [Overview](#1-overview)
+2. [Installation](#2-installation)
+3. [CLI](#3-cli)
+4. [MCP Server](#4-mcp-server)
+5. [MCP Tools](#5-mcp-tools)
+6. [Annotations](#6-annotations)
+7. [Configuration](#7-configuration)
+8. [Environment Variables](#8-environment-variables)
+9. [LLM Providers](#9-llm-providers)
+10. [Embedding Providers](#10-embedding-providers)
+11. [Storage](#11-storage)
+
+---
+
+## 1. Overview
+
+graph-rag indexes local documentation (Markdown, plain text, PDF, Python
+docstrings) into a hybrid store combining:
+
+- **Vector store** (ChromaDB) — semantic similarity search
+- **Graph store** (NetworkX + JSON) — entity/relation graph with cross-reference edges
+- **Registry** (SQLite) — source and document metadata
+- **Annotation store** (JSON) — human-authored notes linked to graph entities
+
+Retrieval is hybrid: vector search finds candidate chunks, graph expansion
+pulls related chunks via entity/relation edges, and a BM25 reranker orders
+the final results. The system is retrieval-only (no answer generation).
+
+An MCP server exposes 12 tools so an LLM client (Claude, OpenCode, etc.)
+can search, ingest, and annotate documents.
+
+### Architecture
+
+```
+                    ┌──────────────┐
+   CLI / MCP ──────►│  ToolContext  │
+                    └──────┬───────┘
+           ┌──────────────┼──────────────┐
+           ▼              ▼              ▼
+    ┌─────────────┐ ┌──────────┐ ┌────────────┐
+    │ VectorStore │ │GraphStore│ │  Registry  │
+    │  (ChromaDB) │ │(NetworkX)│ │  (SQLite)  │
+    └─────────────┘ └──────────┘ └────────────┘
+           │              │
+           ▼              ▼
+    ┌─────────────┐ ┌──────────────┐
+    │  Embeddings  │ │ Annotations  │
+    │ (sbert/API)  │ │  (JSON file) │
+    └─────────────┘ └──────────────┘
+```
+
+### Ingestion pipeline
+
+```
+File → Parser → DocNode → Chunker → Chunks
+                                      ├──► VectorStore (embeddings)
+                                      ├──► GraphStore (chunk nodes)
+                                      ├──► ReferenceExtractor (cross-ref edges)
+                                      └──► EntityExtractor (LLM → entities + relations)
+```
+
+---
+
+## 2. Installation
+
+```bash
+git clone <repo-url> graph-rag
+cd graph-rag
+
+python -m venv .venv
+.\.venv\Scripts\activate          # Windows
+# source .venv/bin/activate       # Linux/macOS
+
+pip install -e ".[dev]"
+```
+
+This installs the `graph-rag` entry point and all dependencies. The `.[dev]`
+extra includes pytest and development tools.
+
+### Requirements
+
+- Python 3.12+
+- The embedding model (`all-MiniLM-L6-v2`, ~80 MB) is downloaded
+  automatically from HuggingFace on first use and cached locally.
+- An LLM provider for entity extraction (Ollama by default, or any
+  litellm-supported provider). Can be disabled via `extraction.enabled: false`.
+
+---
+
+## 3. CLI
+
+All commands accept `--config <path>` (or `-c`) as a global option **before**
+the subcommand:
+
+```bash
+graph-rag --config /path/to/config.yaml <subcommand>
+```
+
+### Commands
+
+| Command | Description |
+|---|---|
+| `graph-rag` | Start MCP **stdio** server (default, no subcommand) |
+| `graph-rag serve` | Start MCP **HTTP** server on configured host:port |
+| `graph-rag ingest --source <name>` | Ingest documents from a registered source |
+| `graph-rag rebuild [--source <name>]` | Clear and reingest (all or one source) |
+| `graph-rag search "<query>"` | Search the documentation memory |
+| `graph-rag stats` | Show graph and vector store statistics |
+| `graph-rag list-sources` | List all registered sources |
+| `graph-rag list-docs [--source <name>]` | List ingested documents |
+| `graph-rag reconcile` | Interactively resolve stale annotations |
+
+### Examples
+
+```bash
+# Ingest from a source defined in config.yaml
+graph-rag ingest --source project-docs
+
+# Search with default hybrid mode
+graph-rag search "how does authentication work"
+
+# Vector-only search, top 10 results
+graph-rag search "configuration options" --top-k 10 --mode vector
+
+# Rebuild everything
+graph-rag rebuild
+
+# Rebuild a single source
+graph-rag rebuild --source project-docs
+
+# View stats
+graph-rag stats
+```
+
+#### `ingest` options
+
+```
+--source <name>   Source name to ingest (must be in config.yaml)  [required]
+--path <path>     Override source path from config
+```
+
+#### `search` options
+
+```
+--top-k <int>     Number of results (default: 5)
+--mode <str>      Search mode: hybrid | vector | graph (default: hybrid)
+```
+
+#### `reconcile` (interactive)
+
+After a rebuild, some annotation entity links may be stale. The `reconcile`
+command iterates over each stale/orphaned annotation and prompts:
+
+```
+[1/3] "This API was deprecated in v2"
+  About: deprecation notice
+  Missing entities: OldAPI
+  Suggested: "NewAPI" (confidence: 0.92)
+
+  [r]elink  [k]eep orphaned  [d]elete  [s]kip
+  Choice [s]:
+```
+
+- **r** — relink to a (suggested) entity
+- **k** — keep as orphaned (status = orphaned)
+- **d** — delete the annotation permanently
+- **s** — skip (default)
+
+---
+
+## 4. MCP Server
+
+graph-rag exposes an MCP server with two transports:
+
+### stdio (default)
+
+No subcommand — just run `graph-rag`:
+
+```bash
+graph-rag
+# or with explicit config:
+graph-rag --config /path/to/config.yaml
+```
+
+Output: `Starting MCP stdio server...`
+
+Use this for local agent integration (stdin/stdout communication).
+
+### HTTP (streamable-http)
+
+```bash
+graph-rag serve
+```
+
+Output:
+```
+Starting MCP HTTP server on 127.0.0.1:8765...
+```
+
+The server uses the streamable-http transport and mounts at the `/mcp` path.
+
+### Connecting from an MCP client
+
+| Client | URL |
+|---|---|
+| Local stdio | `graph-rag` (command) |
+| Local HTTP | `http://127.0.0.1:8765/mcp` |
+| Remote HTTP | `http://<host>:<port>/mcp` |
+
+> **Important:** The `/mcp` suffix is required for HTTP connections. Connecting
+> to `http://127.0.0.1:8765` (without `/mcp`) will fail.
+
+### LAN access
+
+To allow connections from other machines:
+
+1. Set `mcp.http.host: 0.0.0.0` in `config.yaml`
+2. Open the port in your firewall (e.g. Windows: `netsh advfirewall firewall add rule name="graph-rag" dir=in action=allow protocol=TCP localport=8765`)
+
+---
+
+## 5. MCP Tools
+
+12 tools are registered on the MCP server. All return JSON strings.
+
+### Document tools
+
+| Tool | Parameters | Description |
+|---|---|---|
+| `search_docs` | `query: str`, `top_k: int = 5`, `mode: str = "hybrid"` | Hybrid/vector/graph search; returns ranked chunks with citations |
+| `get_doc` | `source_path: str` | Get full document content and metadata by path |
+| `add_doc` | `path: str`, `source_name: str = "ad-hoc"`, `recursive: bool = True` | Ingest a local file or directory |
+| `fetch_doc` | `url: str`, `source_name: str = "web"` | Fetch a URL, extract content (trafilatura), and ingest |
+| `list_sources` | — | List all registered sources with doc counts and timestamps |
+| `list_docs` | `source: str = ""` | List all ingested documents, optionally filtered by source |
+| `graph_stats` | — | Graph/vector/registry/annotation statistics |
+| `rebuild` | `source: str = ""` | Clear and reingest; auto-reconciles annotations |
+
+### Annotation tools
+
+| Tool | Parameters | Description |
+|---|---|---|
+| `add_annotation` | `text: str`, `about: str`, `entities: str = ""`, `author: str = "user"` | Create an annotation linked to entities |
+| `list_annotations` | `status: str = ""` | List annotations (filter: active/stale/orphaned) |
+| `get_annotations` | `entity: str` | Get all annotations linked to an entity |
+| `resolve_annotation` | `annotation_id: str`, `action: str`, `new_entities: str = ""` | Resolve a stale annotation (relink/keep_orphaned/delete) |
+
+> **Note:** In the MCP interface, `entities` and `new_entities` are
+> comma-separated strings (e.g. `"EntityA,EntityB"`). In the Python API
+> (`ToolContext`), they are `list[str]`.
+
+### Example: `search_docs` result
+
+```json
+{
+  "query": "how does authentication work",
+  "mode": "hybrid",
+  "result_count": 3,
+  "results": [
+    {
+      "citation": "docs/auth.md#overview",
+      "content": "Authentication is handled via OAuth 2.0...",
+      "score": 0.8421,
+      "source_path": "docs/auth.md",
+      "heading_path": ["Authentication", "Overview"],
+      "line_start": 1,
+      "line_end": 28,
+      "related": ["docs/auth.md#token-refresh", "docs/api.md#auth-header"]
+    }
+  ]
+}
+```
+
+### Example: `graph_stats` result
+
+```json
+{
+  "graph": {
+    "nodes": 142,
+    "edges": 87,
+    "chunks": 56,
+    "entities": 34,
+    "annotations": 5
+  },
+  "vector_store": {
+    "chunks": 56
+  },
+  "registry": {
+    "sources": 2,
+    "documents": 12
+  },
+  "annotations": {
+    "total": 5
+  }
+}
+```
+
+### Example: `rebuild` result
+
+```json
+{
+  "rebuilt_sources": 1,
+  "results": [
+    {
+      "source": "project-docs",
+      "files_found": 12,
+      "docs_ingested": 12,
+      "chunks_created": 56,
+      "reference_edges": 23,
+      "entities_extracted": 34,
+      "relations_extracted": 18,
+      "failures": []
+    }
+  ],
+  "reconciliation": {
+    "annotations_total": 5,
+    "annotations_valid": 3,
+    "annotations_auto_relinked": 1,
+    "annotations_stale": 1,
+    "annotations_orphaned": 0,
+    "stale_details": [
+      {
+        "annotation_id": "ann_abc123",
+        "text": "This API was deprecated in v2",
+        "about": "deprecation notice",
+        "missing_entities": ["OldAPI"],
+        "suggested_matches": [
+          {"missing": "OldAPI", "suggested": "NewAPI", "confidence": 0.92}
+        ],
+        "status": "stale"
+      }
+    ],
+    "auto_relinked": [
+      {"annotation_id": "ann_def456", "old": "ConfigV1", "new": "ConfigV2"}
+    ]
+  }
+}
+```
+
+---
+
+## 6. Annotations
+
+Annotations are human-authored notes linked to entities in the graph. They are
+embedded for vector search and stored in a separate `annotations.json` file
+(not cleared by rebuild).
+
+### Creating annotations
+
+Two paths:
+
+1. **Explicit entities (fast path, no LLM call):** Provide entity names directly.
+
+   ```
+   add_annotation(
+     text="This API was deprecated in v2, use NewAPI instead",
+     about="deprecation of OldAPI",
+     entities="OldAPI,NewAPI"
+   )
+   ```
+
+2. **LLM-assisted (no explicit entities):** The LLM interprets the `about`
+   context and annotation text to:
+   - Extract new entities and relations from the text
+   - Match against existing graph entities to determine `target_entities`
+
+   ```
+   add_annotation(
+     text="The config system was redesigned in v3",
+     about="config redesign"
+   )
+   ```
+
+### Annotation lifecycle
+
+```
+                  add_annotation
+                        │
+                        ▼
+                   status: active
+                        │
+                    rebuild
+                        │
+               ┌────────┴────────┐
+               ▼                 ▼
+        auto-relink         stale/orphaned
+      (>= 0.85 match)            │
+               │                 ▼
+        status: active     resolve_annotation
+                              │
+                   ┌──────────┼──────────┐
+                   ▼          ▼          ▼
+              relink    keep_orphaned   delete
+              (active)   (orphaned)   (deleted)
+```
+
+### Reconciliation
+
+After a `rebuild`, document-derived entities may have changed. The reconciler
+(`AnnotationReconciler`) checks each annotation's `target_entities` against
+the current graph:
+
+- **Auto-relink:** If a missing entity has a fuzzy match
+  (`difflib.SequenceMatcher` ratio >= `annotations.relink_threshold`, default
+  `0.85`), the annotation is automatically relinked to the new entity name.
+- **Stale:** If some entities have no high-confidence match but suggestions
+  exist (ratio < 0.85), the annotation is flagged as `stale`.
+- **Orphaned:** If no candidates are found at all, the annotation is marked
+  `orphaned`.
+
+### Resolving stale annotations
+
+Two resolution paths:
+
+1. **CLI (interactive):** `graph-rag reconcile` — prompts for each stale
+   annotation (see [CLI](#3-cli)).
+
+2. **MCP (agent-driven):** The `rebuild` tool returns `stale_details` in its
+   result. An LLM agent can then call `resolve_annotation` for each:
+
+   ```
+   resolve_annotation(
+     annotation_id="ann_abc123",
+     action="relink",
+     new_entities="NewAPI"
+   )
+   ```
+
+   Actions:
+   - `relink` — update target entities and set status to `active` (requires
+     `new_entities`)
+   - `keep_orphaned` — set status to `orphaned` (entity links removed)
+   - `delete` — permanently remove the annotation from all stores
+
+### Listing annotations
+
+```
+list_annotations(status="stale")
+```
+
+```json
+{
+  "annotation_count": 1,
+  "annotations": [
+    {
+      "annotation_id": "ann_abc123",
+      "text": "This API was deprecated in v2",
+      "about": "deprecation notice",
+      "author": "user",
+      "target_entities": ["OldAPI"],
+      "created_at": "2025-07-14T10:30:00Z",
+      "status": "stale"
+    }
+  ]
+}
+```
+
+---
+
+## 7. Configuration
+
+Configuration is layered (lowest → highest priority, deep-merged):
+
+| Layer | Source | Priority |
+|---|---|---|
+| 1 | Built-in Pydantic defaults | lowest |
+| 2 | User-level: `~/.config/graph-rag/config.yaml` (Linux) or `%APPDATA%/graph-rag/config.yaml` (Windows) | |
+| 3 | Repo-level: `config.yaml` found by walking up from cwd | |
+| 4 | Explicit: `--config <path>` or `GRAPH_RAG_CONFIG` env var (replaces layer 3) | |
+| 5 | Environment variables (`MEMORY_DIR`, `LITELLM_*`, `EMBEDDING_*`) | |
+| 6 | CLI arguments | highest |
+
+Nested dicts are merged recursively. Lists (e.g. `sources.local`) are replaced
+entirely, not concatenated.
+
+### YAML sections
+
+```yaml
+llm:
+  provider: ollama          # ollama | openai | azure | anthropic | openrouter | ...
+  model: llama3.1
+  base_url: http://localhost:11434
+  api_key: null
+  timeout: 300
+
+embedding:
+  provider: sentence-transformers   # sentence-transformers | openai | azure | cohere
+  model: all-MiniLM-L6-v2
+  api_key: null                     # for remote providers
+  base_url: null                    # for Azure or custom endpoints
+  # dimensions: 384                  # auto-detected from model
+
+storage:
+  memory_dir: null          # null → fallback to <project_dir>/memory/
+  # chroma_path, graph_path, registry_path, annotations_path
+  # are derived at runtime from memory_dir if not set
+
+chunking:
+  strategy: heading         # heading | fixed | recursive
+  max_chunk_tokens: 512
+  overlap_tokens: 64
+
+retrieval:
+  top_k: 20                 # candidates from vector search
+  final_k: 5                # results returned
+  graph_expansion_depth: 2
+  reranker: bm25            # bm25 | none
+
+extraction:
+  enabled: true             # set false to skip LLM entity extraction
+  fail_gracefully: true     # if true, errors don't crash ingestion
+
+annotations:
+  relink_threshold: 0.85   # fuzzy match threshold for auto-relink
+
+mcp:
+  stdio: true
+  http:
+    enabled: true
+    host: 127.0.0.1
+    port: 8765
+
+sources:
+  local:
+    - name: project-docs
+      path: ./docs
+      glob: "**/*.md"
+```
+
+---
+
+## 8. Environment Variables
+
+Environment variables override YAML config values (layer 5).
+
+### Storage
+
+| Variable | Overrides | Description |
+|---|---|---|
+| `MEMORY_DIR` | `storage.memory_dir` | Path to the memory store directory |
+| `GRAPH_RAG_CONFIG` | — | Explicit config file path (replaces repo-level config) |
+| `XDG_CONFIG_HOME` | — | User config directory (Linux/macOS, affects layer 2) |
+
+### LLM
+
+| Variable | Overrides | Description |
+|---|---|---|
+| `LITELLM_PROVIDER` | `llm.provider` | Provider name (ollama, openai, azure, ...) |
+| `LITELLM_MODEL` | `llm.model` | Model name |
+| `LITELLM_API_KEY` | `llm.api_key` | API key for the provider |
+| `LITELLM_BASE_URL` | `llm.base_url` | Base URL for the provider endpoint |
+
+### Embedding
+
+| Variable | Overrides | Description |
+|---|---|---|
+| `EMBEDDING_MODEL` | `embedding.model` | Embedding model name |
+| `EMBEDDING_PROVIDER` | `embedding.provider` | Provider (sentence-transformers, openai, ...) |
+| `EMBEDDING_API_KEY` | `embedding.api_key` | API key for remote embedding providers |
+| `EMBEDDING_BASE_URL` | `embedding.base_url` | Base URL for Azure or custom endpoints |
+
+> **Note:** Empty or whitespace-only env vars are ignored (the YAML value is
+> kept). Not all YAML fields have an env var equivalent — fields like
+> `llm.timeout`, `retrieval.top_k`, `chunking.*`, and `mcp.*` can only be set
+> via YAML.
+
+### Example: env-var-only configuration
+
+```bash
+export LITELLM_PROVIDER=openrouter
+export LITELLM_MODEL=z-ai/glm-5.2
+export LITELLM_API_KEY=sk-or-v1-xxxxx
+export EMBEDDING_MODEL=all-MiniLM-L6-v2
+export MEMORY_DIR=/data/graph-rag-memory
+
+graph-rag ingest --source project-docs
+graph-rag
+```
+
+---
+
+## 9. LLM Providers
+
+The LLM is used for **entity extraction** (during ingestion) and **annotation
+interpretation** (when no explicit entities are provided). It is NOT used for
+answer generation (the system is retrieval-only).
+
+All providers are accessed via [litellm](https://github.com/BerriAI/litellm).
+The `provider` value maps to litellm's model routing.
+
+### Ollama (default, local)
+
+```yaml
+llm:
+  provider: ollama
+  model: llama3.1
+  base_url: http://localhost:11434
+  api_key: null
+```
+
+Or via env vars:
+```bash
+export LITELLM_PROVIDER=ollama
+export LITELLM_MODEL=llama3.1
+export LITELLM_BASE_URL=http://localhost:11434
+```
+
+### OpenAI
+
+```yaml
+llm:
+  provider: openai
+  model: gpt-4o
+  base_url: null            # uses OpenAI default
+  api_key: sk-xxxxx        # or set LITELLM_API_KEY
+```
+
+### OpenRouter
+
+```yaml
+llm:
+  provider: openrouter
+  model: z-ai/glm-5.2
+  base_url: null            # uses OpenRouter default
+  api_key: sk-or-v1-xxxxx  # or set LITELLM_API_KEY
+```
+
+### Azure
+
+```yaml
+llm:
+  provider: azure
+  model: gpt-4o
+  base_url: https://my-resource.openai.azure.com
+  api_key: xxxx            # or set LITELLM_API_KEY
+```
+
+### Anthropic
+
+```yaml
+llm:
+  provider: anthropic
+  model: claude-sonnet-4-20250514
+  base_url: null
+  api_key: sk-ant-xxxxx    # or set LITELLM_API_KEY
+```
+
+### Disabling entity extraction
+
+If you don't have an LLM available, or want vector-only search:
+
+```yaml
+extraction:
+  enabled: false
+```
+
+Ingestion will skip entity/relation extraction. Vector search and reference
+extraction (cross-document links) still work. Annotations can still be created
+with explicit entity names (fast path, no LLM).
+
+With `fail_gracefully: true` (default), LLM errors during ingestion are caught
+and logged — the batch continues without crashing.
+
+---
+
+## 10. Embedding Providers
+
+Embeddings convert text chunks into vectors for semantic similarity search.
+
+### sentence-transformers (default, local)
+
+```yaml
+embedding:
+  provider: sentence-transformers
+  model: all-MiniLM-L6-v2
+```
+
+- The model is downloaded automatically from HuggingFace on first use (~80 MB).
+- Cached at `~/.cache/huggingface/hub/` (Linux/macOS) or
+  `%USERPROFILE%\.cache\huggingface\hub\` (Windows).
+- No API key required.
+- Other local models: `BAAI/bge-small-en`, `thenlper/gte-small`, etc.
+
+### OpenAI embeddings
+
+```yaml
+embedding:
+  provider: openai
+  model: text-embedding-3-small
+  api_key: sk-xxxxx        # or set EMBEDDING_API_KEY
+```
+
+### Azure embeddings
+
+```yaml
+embedding:
+  provider: azure
+  model: text-embedding-3-small
+  base_url: https://my-resource.openai.azure.com
+  api_key: xxxx            # or set EMBEDDING_API_KEY
+```
+
+### Cohere embeddings
+
+```yaml
+embedding:
+  provider: cohere
+  model: embed-english-v3.0
+  api_key: xxxx            # or set EMBEDDING_API_KEY
+```
+
+> **Note:** The vector dimensions are auto-detected from the model on first
+> use. You can override with `embedding.dimensions` if needed, but mismatched
+> dimensions will cause ChromaDB errors.
+
+---
+
+## 11. Storage
+
+The memory store contains all indexed data:
+
+```
+<memory_dir>/
+├── chroma/            # ChromaDB vector store (chunks + annotations)
+├── graph.json         # NetworkX graph (chunks, entities, relations, annotations)
+├── registry.db       # SQLite registry (sources, documents)
+└── annotations.json   # Human-authored annotations (survives rebuild)
+```
+
+### Resolution order
+
+1. If `storage.memory_dir` is set (YAML or `MEMORY_DIR` env var), use that
+   path. Must be writable.
+2. If not set or not writable, fall back to `<project_dir>/memory/` where
+   `project_dir` is the directory of the highest-priority config file (or cwd
+   if no config file was found).
+
+### Notes
+
+- **`annotations.json` is NOT cleared by `rebuild`.** Only the graph links
+  are recreated during reconciliation. The annotation text and metadata
+  persist.
+- **ChromaDB file locks on Windows:** the vector store calls
+  `client.reset()` on close to release locks. If you encounter lock errors,
+  ensure no other process is accessing the `chroma/` directory.
+- To move the memory store, set `MEMORY_DIR` or `storage.memory_dir` to the
+  new path. Existing data is not migrated — reingest with
+  `graph-rag rebuild`.

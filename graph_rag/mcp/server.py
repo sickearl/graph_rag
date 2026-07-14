@@ -4,11 +4,11 @@ Exposes 12 tools via the Model Context Protocol. Supports both stdio
 and HTTP/SSE transports.
 
 Server is started via the CLI:
-    # stdio (default, for agents)
-    python -m graph_rag.cli serve [--config <path>]
+    # stdio (default, for local agents)
+    graph-rag [--config <path>]
 
     # HTTP/SSE
-    python -m graph_rag.cli serve --http [--config <path>]
+    graph-rag serve [--config <path>]
 """
 
 from __future__ import annotations

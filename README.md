@@ -33,5 +33,6 @@ in `config.yaml: storage.memory_dir`. When that is `null`, it falls back to
 
 ## Configuration
 
-See `config.yaml` for all options (LLM provider, embedding model, chunking,
-retrieval, MCP transport, sources).
+See `config.yaml` for all options, or `docs/GUIDE.md` for the full
+documentation (CLI, MCP tools, annotations, environment variables,
+provider examples).
