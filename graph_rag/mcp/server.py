@@ -261,4 +261,9 @@ def run_http(host: str = "127.0.0.1", port: int = 8765, config_path: Optional[st
     """Run the MCP server in HTTP/SSE mode."""
     server, _ = create_server(config_path, host=host)
     server.settings.port = port
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        server.settings.transport_security = None
+        print(f"[graph-rag] DNS rebinding protection disabled for host={host}")
+    else:
+        print(f"[graph-rag] DNS rebinding protection enabled for host={host}")
     server.run(transport="streamable-http")
