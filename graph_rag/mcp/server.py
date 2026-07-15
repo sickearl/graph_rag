@@ -38,9 +38,25 @@ def create_server(config_path: Optional[str] = None, host: Optional[str] = None)
     config, project_dir, memory_dir = load_config(config_path)
     ctx = ToolContext(config, project_dir, memory_dir)
 
+    effective_host = host or config.mcp.http.host
+
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    if effective_host in ("127.0.0.1", "localhost", "::1"):
+        transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        )
+    else:
+        transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=False,
+        )
+
     server = FastMCP(
         "graph-rag",
-        host=host or config.mcp.http.host,
+        host=effective_host,
+        transport_security=transport_security,
         instructions=(
             "Graph-based RAG documentation memory. "
             "Use search_docs to find relevant documentation chunks with citations. "

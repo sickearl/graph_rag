@@ -227,6 +227,11 @@ To allow connections from other machines:
 1. Set `mcp.http.host: 0.0.0.0` in `config.yaml`
 2. Open the port in your firewall (e.g. Windows: `netsh advfirewall firewall add rule name="graph-rag" dir=in action=allow protocol=TCP localport=8765`)
 
+The MCP SDK auto-enables DNS rebinding protection when the host is
+`127.0.0.1` or `localhost`, restricting allowed `Host` headers to localhost
+only. When `host: 0.0.0.0`, this protection is disabled, allowing LAN
+clients to connect without a 421 (Misdirected Request) error.
+
 ---
 
 ## 5. MCP Tools
