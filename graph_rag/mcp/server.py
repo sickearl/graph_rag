@@ -38,25 +38,9 @@ def create_server(config_path: Optional[str] = None, host: Optional[str] = None)
     config, project_dir, memory_dir = load_config(config_path)
     ctx = ToolContext(config, project_dir, memory_dir)
 
-    effective_host = host or config.mcp.http.host
-
-    from mcp.server.transport_security import TransportSecuritySettings
-
-    if effective_host in ("127.0.0.1", "localhost", "::1"):
-        transport_security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
-            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
-        )
-    else:
-        transport_security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=False,
-        )
-
     server = FastMCP(
         "graph-rag",
-        host=effective_host,
-        transport_security=transport_security,
+        host=host or config.mcp.http.host,
         instructions=(
             "Graph-based RAG documentation memory. "
             "Use search_docs to find relevant documentation chunks with citations. "
@@ -261,9 +245,4 @@ def run_http(host: str = "127.0.0.1", port: int = 8765, config_path: Optional[st
     """Run the MCP server in HTTP/SSE mode."""
     server, _ = create_server(config_path, host=host)
     server.settings.port = port
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        server.settings.transport_security = None
-        print(f"[graph-rag] DNS rebinding protection disabled for host={host}")
-    else:
-        print(f"[graph-rag] DNS rebinding protection enabled for host={host}")
     server.run(transport="streamable-http")
