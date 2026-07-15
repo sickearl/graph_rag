@@ -22,12 +22,15 @@ from graph_rag.config import load_config
 from graph_rag.mcp.tools import ToolContext, TOOL_REGISTRY
 
 
-def create_server(config_path: Optional[str] = None) -> tuple[FastMCP, ToolContext]:
+def create_server(config_path: Optional[str] = None, host: Optional[str] = None) -> tuple[FastMCP, ToolContext]:
     """Create and configure the MCP server with all tools.
 
     Args:
         config_path: Optional explicit path to config file. If None,
             auto-discovers via layered config resolution.
+        host: Optional host override (from run_http). If None, uses
+            config.mcp.http.host. Passed to FastMCP constructor so DNS
+            rebinding protection is configured correctly for non-localhost.
 
     Returns:
         Tuple of (server, tool_context).
@@ -37,6 +40,7 @@ def create_server(config_path: Optional[str] = None) -> tuple[FastMCP, ToolConte
 
     server = FastMCP(
         "graph-rag",
+        host=host or config.mcp.http.host,
         instructions=(
             "Graph-based RAG documentation memory. "
             "Use search_docs to find relevant documentation chunks with citations. "
@@ -239,7 +243,6 @@ def run_stdio(config_path: Optional[str] = None) -> None:
 
 def run_http(host: str = "127.0.0.1", port: int = 8765, config_path: Optional[str] = None) -> None:
     """Run the MCP server in HTTP/SSE mode."""
-    server, _ = create_server(config_path)
-    server.settings.host = host
+    server, _ = create_server(config_path, host=host)
     server.settings.port = port
     server.run(transport="streamable-http")
