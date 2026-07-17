@@ -54,6 +54,10 @@ retrieval:
 
 mcp:
   stdio: true
+  # Server description sent to LLM clients during MCP discovery.
+  # null → uses built-in default. Use ${default} to include it in custom text.
+  # server_description: "Access to the RDNet technical archive. ${default}"
+  server_description: null
   http:
     enabled: true
     host: 127.0.0.1

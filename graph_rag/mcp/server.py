@@ -22,6 +22,30 @@ from graph_rag.config import load_config
 from graph_rag.mcp.tools import ToolContext, TOOL_REGISTRY
 
 
+DEFAULT_INSTRUCTIONS = (
+    "Graph-based RAG documentation memory. "
+    "Use search_docs to find relevant documentation chunks with citations. "
+    "Use add_doc to ingest local files, fetch_doc for web URLs, "
+    "list_sources/list_docs to browse the corpus, graph_stats for "
+    "store statistics, and rebuild to reingest. "
+    "Use add_annotation to attach human-authored notes to entities, "
+    "list_annotations/get_annotations to browse them, and "
+    "resolve_annotation to fix stale links after a rebuild."
+)
+
+
+def _resolve_instructions(server_description: Optional[str]) -> str:
+    """Build the MCP instructions string from config.
+
+    - None → use DEFAULT_INSTRUCTIONS
+    - "${default}" in the string → replaced with DEFAULT_INSTRUCTIONS
+    - otherwise → used as-is
+    """
+    if server_description is None:
+        return DEFAULT_INSTRUCTIONS
+    return server_description.replace("${default}", DEFAULT_INSTRUCTIONS)
+
+
 def create_server(config_path: Optional[str] = None, host: Optional[str] = None) -> tuple[FastMCP, ToolContext]:
     """Create and configure the MCP server with all tools.
 
@@ -41,16 +65,7 @@ def create_server(config_path: Optional[str] = None, host: Optional[str] = None)
     server = FastMCP(
         "graph-rag",
         host=host or config.mcp.http.host,
-        instructions=(
-            "Graph-based RAG documentation memory. "
-            "Use search_docs to find relevant documentation chunks with citations. "
-            "Use add_doc to ingest local files, fetch_doc for web URLs, "
-            "list_sources/list_docs to browse the corpus, graph_stats for "
-            "store statistics, and rebuild to reingest. "
-            "Use add_annotation to attach human-authored notes to entities, "
-            "list_annotations/get_annotations to browse them, and "
-            "resolve_annotation to fix stale links after a rebuild."
-        ),
+        instructions=_resolve_instructions(config.mcp.server_description),
     )
 
     @server.tool()

@@ -87,6 +87,11 @@ pip install -e ".[dev]"
 This installs the `graph-rag` entry point and all dependencies. The `.[dev]`
 extra includes pytest and development tools.
 
+> **Important:** Use `pip install -e .` (editable mode). With a regular
+> `pip install .`, changes from `git pull` are **not** live — the installed
+> package in `site-packages/` is a frozen copy. Editable mode links to your
+> repo source, so `git pull` is immediately effective without reinstalling.
+
 ### Requirements
 
 - Python 3.12+
@@ -94,6 +99,39 @@ extra includes pytest and development tools.
   automatically from HuggingFace on first use and cached locally.
 - An LLM provider for entity extraction (Ollama by default, or any
   litellm-supported provider). Can be disabled via `extraction.enabled: false`.
+
+### Running without activating the venv
+
+If you prefer not to activate the virtualenv (e.g. for service scripts or
+remote sessions), invoke the binary or module directly via the venv path:
+
+**Linux/macOS:**
+
+```bash
+# Entry point script
+.venv/bin/graph-rag serve
+.venv/bin/graph-rag ingest --source project-docs
+
+# Python module form (note the underscore in the module name)
+.venv/bin/python -m graph_rag.cli serve
+.venv/bin/python -m graph_rag.cli ingest --source project-docs
+```
+
+**Windows:**
+
+```powershell
+# Entry point script
+.\.venv\Scripts\graph-rag.exe serve
+.\.venv\Scripts\graph-rag.exe ingest --source project-docs
+
+# Python module form
+.\.venv\Scripts\python.exe -m graph_rag.cli serve
+.\.venv\Scripts\python.exe -m graph_rag.cli ingest --source project-docs
+```
+
+Both forms are equivalent — the entry point script is just a thin wrapper
+around `python -m graph_rag.cli`. The module name is `graph_rag` (underscore),
+not `graph-rag` (hyphen) — hyphens are not valid in Python module names.
 
 ---
 
@@ -105,6 +143,10 @@ the subcommand:
 ```bash
 graph-rag --config /path/to/config.yaml <subcommand>
 ```
+
+> Without an activated venv, prefix the commands with the venv path:
+> `.venv/bin/graph-rag` (Linux) or `.\.venv\Scripts\graph-rag.exe` (Windows).
+> See [Installation](#2-installation) for details.
 
 ### Commands
 
@@ -219,6 +261,36 @@ The server uses the streamable-http transport and mounts at the `/mcp` path.
 
 > **Important:** The `/mcp` suffix is required for HTTP connections. Connecting
 > to `http://127.0.0.1:8765` (without `/mcp`) will fail.
+
+### Server description
+
+The `server_description` config field controls the instructions string sent
+to LLM clients during MCP discovery. It tells the model what the server does
+and how to use its tools.
+
+```yaml
+mcp:
+  # null → uses built-in default instructions
+  server_description: null
+```
+
+To prepend or append custom context while keeping the default tool guide,
+use `${default}`:
+
+```yaml
+mcp:
+  server_description: "Access to the RDNet technical archive. ${default}"
+```
+
+When `server_description` is `null`, the built-in default is used:
+
+> Graph-based RAG documentation memory. Use search_docs to find relevant
+> documentation chunks with citations. Use add_doc to ingest local files,
+> fetch_doc for web URLs, list_sources/list_docs to browse the corpus,
+> graph_stats for store statistics, and rebuild to reingest. Use
+> add_annotation to attach human-authored notes to entities,
+> list_annotations/get_annotations to browse them, and resolve_annotation
+> to fix stale links after a rebuild.
 
 ### LAN access
 
@@ -525,6 +597,7 @@ annotations:
 
 mcp:
   stdio: true
+  server_description: null   # null → built-in default; use ${default} to include it
   http:
     enabled: true
     host: 127.0.0.1

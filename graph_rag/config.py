@@ -75,6 +75,7 @@ class HttpConfig(BaseModel):
 class McpConfig(BaseModel):
     stdio: bool = True
     http: HttpConfig = HttpConfig()
+    server_description: Optional[str] = None
 
 
 class LocalSource(BaseModel):
