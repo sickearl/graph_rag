@@ -589,7 +589,8 @@ retrieval:
   reranker: bm25            # bm25 | none
 
 extraction:
-  enabled: true             # set false to skip LLM entity extraction
+  enabled: true             # true: full hybrid (vector + entity graph)
+                            # false: vector-only mode (no LLM, fast ingestion)
   fail_gracefully: true     # if true, errors don't crash ingestion
   max_retries: 3            # retries on rate limit / resource exhaustion
   retry_base_delay: 2.0     # base delay (seconds) for exponential backoff
@@ -731,21 +732,109 @@ llm:
   api_key: sk-ant-xxxxx    # or set LITELLM_API_KEY
 ```
 
-### Disabling entity extraction
+### Extraction modes
 
-If you don't have an LLM available, or want vector-only search:
+The `extraction.enabled` flag controls whether the LLM is used for entity and
+relation extraction during ingestion. This determines whether graph-rag
+operates in **full hybrid mode** (vector + graph) or **vector-only mode**.
+
+#### Full hybrid mode (default, `enabled: true`)
+
+```yaml
+extraction:
+  enabled: true
+```
+
+The LLM is called once per chunk to extract entities (concepts, components,
+APIs, tools, configs, protocols) and their relationships (uses, depends-on,
+extends, implements, references, configures). These populate the graph store
+with entity nodes and relation edges, enabling graph-based retrieval and
+graph expansion during hybrid search.
+
+**What's active:**
+- Vector search (ChromaDB embeddings)
+- Entity/relation graph (LLM-extracted)
+- Cross-reference edges (link-based, no LLM)
+- Hybrid search (`mode: "hybrid"`) — vector candidates + graph expansion
+- Graph search (`mode: "graph"`) — traverse entity/relation edges
+- Annotations with LLM-assisted target resolution
+
+**Cost:** one LLM call per chunk. A 261-chunk PDF generates 261 calls. With
+a paid model at ~30s per call, that's ~2 hours. Use `rate_limit_delay` and
+`max_retries` to handle rate limits (see [Rate limit handling](#rate-limit-handling)).
+
+#### Vector-only mode (`enabled: false`)
 
 ```yaml
 extraction:
   enabled: false
 ```
 
-Ingestion will skip entity/relation extraction. Vector search and reference
-extraction (cross-document links) still work. Annotations can still be created
-with explicit entity names (fast path, no LLM).
+Disables LLM entity extraction entirely. No LLM calls during ingestion —
+only local embeddings are generated. Ingestion is fast (seconds, not minutes).
 
-With `fail_gracefully: true` (default), LLM errors during ingestion are caught
-and logged — the batch continues without crashing.
+**What's still active:**
+- Vector search (ChromaDB embeddings) — full semantic search
+- Cross-reference edges (link-based, no LLM) — chunks linked by markdown
+  headings and explicit references
+- Hybrid search (`mode: "hybrid"`) — vector candidates + chunk-level graph
+  expansion via reference edges
+- Annotations with explicit entity names (fast path, no LLM required)
+
+**What's disabled:**
+- No entity nodes in the graph (only chunk nodes + reference edges)
+- Graph search (`mode: "graph"`) is degraded — few entity-level edges to
+  traverse
+- Annotations without explicit entities fail — `add_annotation` without
+  the `entities` parameter requires the LLM to interpret targets
+
+**When to use vector-only mode:**
+- No LLM provider available (or want to avoid API costs)
+- Fast ingestion needed (large document sets, CI/CD pipelines)
+- Vector search is sufficient for your use case
+- Entity graph is not needed for retrieval quality
+
+#### LLM authentication validation (`enabled: true` only)
+
+When `extraction.enabled: true`, the system validates the LLM API key
+**before** starting ingestion by sending a minimal ping prompt. If
+authentication fails, ingestion is aborted immediately:
+
+```
+09:51:37 Validating LLM API key...
+09:51:55 [AUTH_ERROR] LLM API key validation failed. Ingestion aborted.
+09:51:55 Authentication failed: OpenrouterException - No cookie auth credentials found
+09:51:55 Set LITELLM_API_KEY env var or llm.api_key in config.
+```
+
+This prevents wasting time ingesting files when the key is bad. The result
+JSON includes `extraction_status: "auth_error"`.
+
+Non-auth errors (rate limit, network) do **not** abort ingestion — the key
+might be fine, just transiently unavailable. Extraction proceeds and may
+fail per-chunk, caught by `fail_gracefully`.
+
+#### Graceful failure (`fail_gracefully: true`)
+
+With `fail_gracefully: true` (default), LLM errors during extraction are
+caught and logged — the batch continues without crashing:
+
+```
+09:56:32 [EXTRACT_WARNING] APIError: ResourceExhausted: rate limit reached
+```
+
+The result JSON includes `extraction_status` indicating the outcome:
+
+| Status | Meaning |
+|---|---|
+| `ok` | Extraction completed successfully |
+| `auth_error` | API key invalid — ingestion aborted |
+| `disabled` | `extraction.enabled: false` — skipped |
+| `failed` | Extraction failed after retries — `entities_extracted: 0` |
+| `no_chunks` | No chunks to process |
+
+Set `fail_gracefully: false` to raise on any extraction error (useful for
+CI/CD where you want to catch issues early).
 
 ### Rate limit handling
 
