@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from datetime import datetime
 from typing import Callable, Optional
 
+from graph_rag.ingest.entity_extractor import _is_auth_error, _is_rate_limit_error
 from graph_rag.models import Entity, Relation
 from graph_rag.store.graph_store import GraphStore
 
@@ -118,6 +121,8 @@ class Annotator:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout: int = 300,
+        max_retries: int = 3,
+        retry_base_delay: float = 2.0,
     ):
         self._graph = graph_store
         self._llm_callable = llm_callable
@@ -126,24 +131,71 @@ class Annotator:
         self._api_key = api_key
         self._base_url = base_url
         self._timeout = timeout
+        self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
-        """Call the LLM (or mock) and return the response text."""
+        """Call the LLM (or mock) and return the response text.
+
+        Retries on rate limit / resource exhaustion errors with exponential
+        backoff. Other errors are raised immediately.
+        """
         if self._llm_callable is not None:
             return self._llm_callable(system_prompt, user_prompt)
 
         import litellm
-        response = litellm.completion(
-            model=f"{self._provider}/{self._model}" if self._provider else self._model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            api_key=self._api_key,
-            api_base=self._base_url,
-            timeout=self._timeout,
-        )
-        return response.choices[0].message.content or ""
+        model_str = f"{self._provider}/{self._model}" if self._provider else self._model
+
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = litellm.completion(
+                    model=model_str,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    api_key=self._api_key,
+                    api_base=self._base_url,
+                    timeout=self._timeout,
+                )
+                return response.choices[0].message.content or ""
+            except Exception as e:
+                if attempt < self._max_retries and _is_rate_limit_error(e):
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    print(
+                        f"{datetime.now():%H:%M:%S} [RETRY] Rate limited, "
+                        f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+
+    def validate_llm(self) -> tuple[bool, str]:
+        """Ping the LLM with a minimal prompt to validate the API key.
+
+        Returns:
+            (success, error_message). On success, error_message is empty.
+            On auth failure, error_message describes the issue.
+            Non-auth errors (rate limit, network, mock failures) do not
+            block — the key might be fine.
+        """
+        if self._llm_callable is not None:
+            try:
+                self._llm_callable("test", "ping")
+                return True, ""
+            except Exception as e:
+                if _is_auth_error(e):
+                    return False, f"Authentication failed: {str(e)[:300]}"
+                return True, ""
+
+        try:
+            self._call_llm("test", "ping")
+            return True, ""
+        except Exception as e:
+            if _is_auth_error(e):
+                return False, f"Authentication failed: {str(e)[:300]}"
+            return True, ""
 
     def interpret(
         self,

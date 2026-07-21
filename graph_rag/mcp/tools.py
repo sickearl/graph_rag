@@ -99,6 +99,7 @@ class ToolContext:
     def entity_extractor(self) -> EntityExtractor:
         if self._entity_extractor is None:
             llm_cfg = self.config.llm
+            ext_cfg = self.config.extraction
             self._entity_extractor = EntityExtractor(
                 graph_store=self.graph_store,
                 provider=llm_cfg.provider,
@@ -106,6 +107,9 @@ class ToolContext:
                 api_key=llm_cfg.api_key,
                 base_url=llm_cfg.base_url,
                 timeout=llm_cfg.timeout,
+                max_retries=ext_cfg.max_retries,
+                retry_base_delay=ext_cfg.retry_base_delay,
+                rate_limit_delay=ext_cfg.rate_limit_delay,
             )
         return self._entity_extractor
 
@@ -121,6 +125,7 @@ class ToolContext:
     def annotator(self) -> Annotator:
         if self._annotator is None:
             llm_cfg = self.config.llm
+            ext_cfg = self.config.extraction
             self._annotator = Annotator(
                 graph_store=self.graph_store,
                 provider=llm_cfg.provider,
@@ -128,6 +133,8 @@ class ToolContext:
                 api_key=llm_cfg.api_key,
                 base_url=llm_cfg.base_url,
                 timeout=llm_cfg.timeout,
+                max_retries=ext_cfg.max_retries,
+                retry_base_delay=ext_cfg.retry_base_delay,
             )
         return self._annotator
 
@@ -188,6 +195,34 @@ class ToolContext:
         if not files:
             return {"error": f"No files found at {path} with glob {glob_pattern}"}
 
+        # Validate LLM API key before starting ingestion (if extraction enabled).
+        # This prevents wasting time ingesting files when the key is bad.
+        extraction_status = "ok"
+        if self.config.extraction.enabled:
+            print(f"{datetime.now():%H:%M:%S} Validating LLM API key...", flush=True)
+            ok, err_msg = self.entity_extractor.validate_llm()
+            if not ok:
+                print(
+                    f"{datetime.now():%H:%M:%S} [AUTH_ERROR] LLM API key validation failed. "
+                    f"Ingestion aborted.",
+                    flush=True,
+                )
+                print(f"{datetime.now():%H:%M:%S} {err_msg}", flush=True)
+                print(f"{datetime.now():%H:%M:%S} Set LITELLM_API_KEY env var or llm.api_key in config.", flush=True)
+                return {
+                    "source": source_name,
+                    "error": f"LLM authentication failed: {err_msg}",
+                    "extraction_status": "auth_error",
+                    "files_found": len(files),
+                    "docs_ingested": 0,
+                    "chunks_created": 0,
+                    "reference_edges": 0,
+                    "entities_extracted": 0,
+                    "relations_extracted": 0,
+                    "failures": [],
+                }
+            print(f"{datetime.now():%H:%M:%S} LLM API key valid.", flush=True)
+
         all_chunks = []
         docs_ingested = 0
         total_chunks = 0
@@ -198,17 +233,17 @@ class ToolContext:
                 doc = parse_file(fp, source_name)
                 if doc is None:
                     msg = f"[PARSE_ERROR] {fp.name} — unsupported or empty format"
-                    print(f"{datetime.now():%H:%M:%S} {msg}")
+                    print(f"{datetime.now():%H:%M:%S} {msg}", flush=True)
                     failures.append({"file": str(fp), "error": "parse returned None"})
                     continue
                 chunks_added = self._ingest_doc(doc, source_name)
                 all_chunks.extend(self.chunker.chunk(doc))
                 docs_ingested += 1
                 total_chunks += chunks_added
-                print(f"{datetime.now():%H:%M:%S} [OK] {fp.name} — chunks={chunks_added}")
+                print(f"{datetime.now():%H:%M:%S} [OK] {fp.name} — chunks={chunks_added}", flush=True)
             except Exception as e:
                 msg = f"[INGEST_ERROR] {fp.name} — {e}"
-                print(f"{datetime.now():%H:%M:%S} {msg}")
+                print(f"{datetime.now():%H:%M:%S} {msg}", flush=True)
                 failures.append({"file": str(fp), "error": str(e)})
                 continue
 
@@ -218,26 +253,31 @@ class ToolContext:
             if self.config.extraction.enabled:
                 try:
                     ent_count, rel_count = self.entity_extractor.extract_from_chunks(all_chunks)
-                except Exception:
+                    extraction_status = "ok" if ent_count > 0 else "failed"
+                except Exception as e:
                     if self.config.extraction.fail_gracefully:
+                        print(f"{datetime.now():%H:%M:%S} [EXTRACT_WARNING] {type(e).__name__}: {str(e)[:300]}", flush=True)
                         ent_count = 0
                         rel_count = 0
+                        extraction_status = "failed"
                     else:
                         raise
             else:
+                extraction_status = "disabled"
                 ent_count = 0
                 rel_count = 0
         else:
             ref_edges = 0
             ent_count = 0
             rel_count = 0
+            extraction_status = "no_chunks"
 
         self.graph_store.save()
         self.registry.update_source_ingested(source_name, docs_ingested)
 
         failed = len(failures)
         skipped = len(files) - docs_ingested - failed
-        print(f"{datetime.now():%H:%M:%S} Summary: {docs_ingested} ingested, {failed} failed, {skipped} skipped")
+        print(f"{datetime.now():%H:%M:%S} Summary: {docs_ingested} ingested, {failed} failed, {skipped} skipped", flush=True)
 
         return {
             "source": source_name,
@@ -247,6 +287,7 @@ class ToolContext:
             "reference_edges": ref_edges,
             "entities_extracted": ent_count,
             "relations_extracted": rel_count,
+            "extraction_status": extraction_status,
             "failures": failures,
         }
 
@@ -565,6 +606,17 @@ def add_annotation(
         Dict with annotation_id, target_entities, extracted entities/relations.
     """
     from graph_rag.store.annotation_store import AnnotationStore as _AS
+
+    # If no explicit entities, validate LLM API key before interpretation
+    # (the LLM is needed to resolve targets and extract entities).
+    if entities is None:
+        ok, err_msg = ctx.annotator.validate_llm()
+        if not ok:
+            return {
+                "error": f"LLM authentication failed: {err_msg}",
+                "hint": "Set LITELLM_API_KEY env var or llm.api_key in config, "
+                        "or pass explicit 'entities' to skip the LLM call.",
+            }
 
     created_at = _AS.now_iso()
 

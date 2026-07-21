@@ -591,6 +591,9 @@ retrieval:
 extraction:
   enabled: true             # set false to skip LLM entity extraction
   fail_gracefully: true     # if true, errors don't crash ingestion
+  max_retries: 3            # retries on rate limit / resource exhaustion
+  retry_base_delay: 2.0     # base delay (seconds) for exponential backoff
+  rate_limit_delay: 0.0     # delay (seconds) between LLM calls; set >0 for free-tier models
 
 annotations:
   relink_threshold: 0.85   # fuzzy match threshold for auto-relink
@@ -743,6 +746,37 @@ with explicit entity names (fast path, no LLM).
 
 With `fail_gracefully: true` (default), LLM errors during ingestion are caught
 and logged — the batch continues without crashing.
+
+### Rate limit handling
+
+Entity extraction calls the LLM **once per chunk**. Large documents can
+generate hundreds of calls, which may exceed rate limits on free-tier or
+shared models (e.g. OpenRouter `:free` models typically allow ~32 concurrent
+requests).
+
+Two mechanisms mitigate this:
+
+1. **Retry with exponential backoff** — when a rate limit error is received
+   (`ResourceExhausted`, `429`, `rate limit`), the call is retried up to
+   `max_retries` times with delays of `retry_base_delay * 2^attempt`
+   (default: 2s, 4s, 8s).
+
+2. **Delay between calls** — `rate_limit_delay` adds a fixed delay (in
+   seconds) between consecutive LLM calls during extraction. Set to `0.0`
+   (default) for local models with no limits, or `1.0`–`2.0` for free-tier
+   remote models.
+
+```yaml
+extraction:
+  max_retries: 3
+  retry_base_delay: 2.0
+  rate_limit_delay: 1.0   # 1s between calls → 261 chunks ≈ 4.5 min
+```
+
+> **Warning:** Free tier models on OpenRouter (with `:free` suffix) have
+> aggressive rate limits. A 261-chunk document with `rate_limit_delay: 1.0`
+> takes ~4.5 minutes. For production use, choose a paid model or reduce the
+> chunk count (`chunking.max_chunk_tokens`).
 
 ---
 

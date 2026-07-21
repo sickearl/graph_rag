@@ -52,6 +52,13 @@ retrieval:
   graph_expansion_depth: 2
   reranker: bm25                # bm25 | none
 
+extraction:
+  enabled: true                 # set false to skip LLM entity extraction
+  fail_gracefully: true         # if true, errors don't crash ingestion
+  max_retries: 3                # retries on rate limit / resource exhaustion
+  retry_base_delay: 2.0         # base delay (seconds) for exponential backoff
+  rate_limit_delay: 0.0         # delay (seconds) between LLM calls; set >0 for free-tier models
+
 mcp:
   stdio: true
   # Server description sent to LLM clients during MCP discovery.

@@ -11,10 +11,41 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from datetime import datetime
 from typing import Callable, Optional
 
 from graph_rag.models import Chunk, Entity, Relation
 from graph_rag.store.graph_store import GraphStore
+
+
+def _is_rate_limit_error(error: Exception) -> bool:
+    """Check if an error is a rate limit / resource exhaustion error."""
+    error_str = str(error).lower()
+    return any(s in error_str for s in (
+        "resourceexhausted",
+        "rate limit",
+        "rate_limit",
+        "429",
+        "too many requests",
+    ))
+
+
+def _is_auth_error(error: Exception) -> bool:
+    """Check if an error is an authentication / authorization error."""
+    error_str = str(error).lower()
+    error_type = type(error).__name__.lower()
+    return any(s in error_str or s in error_type for s in (
+        "authenticationerror",
+        "authentication",
+        "auth",
+        "401",
+        "invalid api key",
+        "unauthorized",
+        "no cookie auth credentials",
+        "missing authentication header",
+        "permissiondenied",
+    ))
 
 
 EXTRACTION_PROMPT = """You are a documentation analysis assistant. Extract entities and their relationships from the following documentation chunk.
@@ -102,6 +133,9 @@ class EntityExtractor:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout: int = 300,
+        max_retries: int = 3,
+        retry_base_delay: float = 2.0,
+        rate_limit_delay: float = 0.0,
     ):
         self._graph = graph_store
         self._llm_callable = llm_callable
@@ -110,24 +144,72 @@ class EntityExtractor:
         self._api_key = api_key
         self._base_url = base_url
         self._timeout = timeout
+        self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay
+        self._rate_limit_delay = rate_limit_delay
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
-        """Call the LLM (or mock) and return the response text."""
+        """Call the LLM (or mock) and return the response text.
+
+        Retries on rate limit / resource exhaustion errors with exponential
+        backoff. Other errors are raised immediately.
+        """
         if self._llm_callable is not None:
             return self._llm_callable(system_prompt, user_prompt)
 
         import litellm
-        response = litellm.completion(
-            model=f"{self._provider}/{self._model}" if self._provider else self._model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            api_key=self._api_key,
-            api_base=self._base_url,
-            timeout=self._timeout,
-        )
-        return response.choices[0].message.content or ""
+        model_str = f"{self._provider}/{self._model}" if self._provider else self._model
+
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = litellm.completion(
+                    model=model_str,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    api_key=self._api_key,
+                    api_base=self._base_url,
+                    timeout=self._timeout,
+                )
+                return response.choices[0].message.content or ""
+            except Exception as e:
+                if attempt < self._max_retries and _is_rate_limit_error(e):
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    print(
+                        f"{datetime.now():%H:%M:%S} [RETRY] Rate limited, "
+                        f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+
+    def validate_llm(self) -> tuple[bool, str]:
+        """Ping the LLM with a minimal prompt to validate the API key.
+
+        Returns:
+            (success, error_message). On success, error_message is empty.
+            On auth failure, error_message describes the issue.
+            Non-auth errors (rate limit, network, mock failures) do not
+            block ingestion — the key might be fine.
+        """
+        if self._llm_callable is not None:
+            try:
+                self._llm_callable("test", "ping")
+                return True, ""
+            except Exception as e:
+                if _is_auth_error(e):
+                    return False, f"Authentication failed: {str(e)[:300]}"
+                return True, ""
+
+        try:
+            self._call_llm("test", "ping")
+            return True, ""
+        except Exception as e:
+            if _is_auth_error(e):
+                return False, f"Authentication failed: {str(e)[:300]}"
+            return True, ""
 
     def extract_from_chunk(self, chunk: Chunk) -> tuple[list[Entity], list[Relation]]:
         """Extract entities and relations from a single chunk.
@@ -164,8 +246,18 @@ class EntityExtractor:
         """
         total_entities = 0
         total_relations = 0
-        for chunk in chunks:
+        total = len(chunks)
+        for i, chunk in enumerate(chunks):
             entities, relations = self.extract_from_chunk(chunk)
             total_entities += len(entities)
             total_relations += len(relations)
+            should_log = (total <= 50) or ((i + 1) % 10 == 0) or (i == total - 1)
+            if should_log:
+                print(
+                    f"{datetime.now():%H:%M:%S} [EXTRACT] {i + 1}/{total} — "
+                    f"entities={total_entities}, relations={total_relations}",
+                    flush=True,
+                )
+            if self._rate_limit_delay and i < total - 1:
+                time.sleep(self._rate_limit_delay)
         return total_entities, total_relations
