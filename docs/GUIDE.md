@@ -549,7 +549,8 @@ Configuration is layered (lowest → highest priority, deep-merged):
 | 2 | User-level: `~/.config/graph-rag/config.yaml` (Linux) or `%APPDATA%/graph-rag/config.yaml` (Windows) | |
 | 3 | Repo-level: `config.yaml` found by walking up from cwd | |
 | 4 | Explicit: `--config <path>` or `GRAPH_RAG_CONFIG` env var (replaces layer 3) | |
-| 5 | Environment variables (`MEMORY_DIR`, `LITELLM_*`, `EMBEDDING_*`) | |
+| 5 | `.env` file (loaded via python-dotenv from cwd) | |
+| 6 | Environment variables (`MEMORY_DIR`, `LITELLM_*`, `EMBEDDING_*`) | |
 | 6 | CLI arguments | highest |
 
 Nested dicts are merged recursively. Lists (e.g. `sources.local`) are replaced
@@ -618,7 +619,60 @@ sources:
 
 ## 8. Environment Variables
 
-Environment variables override YAML config values (layer 5).
+Environment variables override YAML config values (layer 6). They can be set
+in the shell, or loaded from a `.env` file (layer 5, see [below](#env-file)).
+
+### `.env` file
+
+graph-rag automatically loads a `.env` file from the **current working
+directory** (the folder where you run `graph-rag`), searching upward through
+parent directories if not found in the CWD itself.
+
+This is convenient for deployment: place `config.yaml` and `.env` together
+in the deploy folder, `cd` into it, activate the venv, and run:
+
+```bash
+cd /opt/graph-rag
+source .venv/bin/activate
+graph-rag serve
+```
+
+Both `config.yaml` and `.env` are found from the CWD — no path arguments
+needed. The `--config` option is not required.
+
+**Precedence** (highest → lowest):
+
+1. CLI args (`--config`, etc.)
+2. Shell env vars (exported in the terminal)
+3. `.env` file (loaded by python-dotenv)
+4. `config.yaml` (layered: user → repo/explicit)
+5. Built-in defaults
+
+Shell env vars **take precedence** over `.env` values (`override=False`).
+This lets you override `.env` settings temporarily from the shell without
+editing the file.
+
+**Example `.env`:**
+
+```bash
+# LLM
+LITELLM_PROVIDER=openrouter
+LITELLM_MODEL=deepseek/deepseek-chat
+LITELLM_API_KEY=sk-or-v1-xxxxx
+
+# Embedding (local, no API key needed)
+EMBEDDING_PROVIDER=local
+EMBEDDING_MODEL=all-MiniLM-L6-v2
+
+# Storage
+MEMORY_DIR=/data/graph-rag-memory
+```
+
+A template with all supported variables is in [`.env.example`](../.env.example).
+
+> **Note:** The `.env` file is **optional**. All configuration can be done
+> via `config.yaml` alone. The `.env` file is useful for secrets (API keys)
+> that should not be committed to version control.
 
 ### Storage
 

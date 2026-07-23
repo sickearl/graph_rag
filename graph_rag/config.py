@@ -5,8 +5,9 @@ Config layers (lowest → highest priority, deep-merged):
     2. User-level config (~/.config/graph-rag/config.yaml or %APPDATA%/graph-rag/config.yaml)
     3. Repo-level config (config.yaml found by walking up from cwd)
     4. Explicit config (--config <path> or GRAPH_RAG_CONFIG env var; replaces layer 3)
-    5. Env vars (MEMORY_DIR, EMBEDDING_MODEL, LITELLM_*)
-    6. CLI args (handled by caller)
+    5. .env file (loaded via python-dotenv from cwd; shell env vars take precedence)
+    6. Env vars (MEMORY_DIR, EMBEDDING_*, LITELLM_*, GRAPH_RAG_CONFIG)
+    7. CLI args (handled by caller)
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import yaml
+from dotenv import find_dotenv, load_dotenv
 from pydantic import BaseModel, Field
 
 
@@ -258,6 +260,12 @@ def load_config(config_path: Optional[str | Path] = None) -> tuple[AppConfig, Pa
         project_dir = loaded_from_dir.resolve()
     else:
         project_dir = Path.cwd().resolve()
+
+    # Load .env from cwd upward (deploy folder). override=False so
+    # shell env vars take precedence over .env file values.
+    env_path = find_dotenv(usecwd=True)
+    if env_path:
+        load_dotenv(dotenv_path=env_path, override=False)
 
     # Env overrides (highest priority after CLI)
     if env_mem := os.environ.get("MEMORY_DIR"):

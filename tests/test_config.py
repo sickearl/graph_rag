@@ -4,6 +4,10 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+import pytest
+
 from graph_rag.config import (
     _deep_merge,
     find_config_files,
@@ -462,4 +466,160 @@ class TestLayeredLoadConfig:
         assert config.llm.provider == "azure"
         assert config.llm.model == "gpt-4o"
         assert project_dir == env_cfg.parent.resolve()
+        #endregion
+
+
+class TestDotenvLoading:
+    """Tests for .env file loading via python-dotenv in load_config()."""
+
+    # Env vars that load_dotenv() may set; cleaned up after each test
+    # to prevent leakage into other test classes.
+    _DOTENV_VARS = (
+        "LITELLM_PROVIDER", "LITELLM_MODEL", "LITELLM_API_KEY", "LITELLM_BASE_URL",
+        "EMBEDDING_PROVIDER", "EMBEDDING_MODEL", "EMBEDDING_API_KEY",
+        "EMBEDDING_BASE_URL", "MEMORY_DIR", "GRAPH_RAG_CONFIG",
+    )
+
+    @pytest.fixture(autouse=True)
+    def _cleanup_dotenv_env(self):
+        yield
+        for var in self._DOTENV_VARS:
+            os.environ.pop(var, None)
+
+    def test_env_file_in_cwd_is_loaded(self, tmp_dir, monkeypatch):
+        #region Arrange
+        deploy_dir = tmp_dir / "deploy"
+        deploy_dir.mkdir()
+        (deploy_dir / ".env").write_text(
+            "LITELLM_PROVIDER=anthropic\n"
+            "LITELLM_MODEL=claude-3-opus\n"
+            "LITELLM_API_KEY=sk-ant-test\n",
+            encoding="utf-8",
+        )
+        (deploy_dir / "config.yaml").write_text(
+            "llm:\n  provider: ollama\n  model: llama3.1\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(deploy_dir)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_dir / "no_xdg"))
+        monkeypatch.delenv("GRAPH_RAG_CONFIG", raising=False)
+        monkeypatch.delenv("LITELLM_PROVIDER", raising=False)
+        monkeypatch.delenv("LITELLM_MODEL", raising=False)
+        monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+        #endregion
+
+        #region Act
+        config, _, _ = load_config()
+        #endregion
+
+        #region Assert
+        assert config.llm.provider == "anthropic"
+        assert config.llm.model == "claude-3-opus"
+        assert config.llm.api_key == "sk-ant-test"
+        #endregion
+
+    def test_shell_env_overrides_env_file(self, tmp_dir, monkeypatch):
+        #region Arrange
+        deploy_dir = tmp_dir / "deploy"
+        deploy_dir.mkdir()
+        (deploy_dir / ".env").write_text(
+            "LITELLM_MODEL=from-env-file\n", encoding="utf-8"
+        )
+        (deploy_dir / "config.yaml").write_text(
+            "llm:\n  model: from-yaml\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(deploy_dir)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_dir / "no_xdg"))
+        monkeypatch.delenv("GRAPH_RAG_CONFIG", raising=False)
+        monkeypatch.setenv("LITELLM_MODEL", "from-shell")
+        #endregion
+
+        #region Act
+        config, _, _ = load_config()
+        #endregion
+
+        #region Assert
+        assert config.llm.model == "from-shell"
+        #endregion
+
+    def test_no_env_file_no_error(self, tmp_dir, monkeypatch):
+        #region Arrange
+        empty_dir = tmp_dir / "empty"
+        empty_dir.mkdir()
+        (empty_dir / "config.yaml").write_text(
+            "llm:\n  provider: ollama\n  model: llama3.1\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(empty_dir)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_dir / "no_xdg"))
+        monkeypatch.delenv("GRAPH_RAG_CONFIG", raising=False)
+        monkeypatch.delenv("LITELLM_PROVIDER", raising=False)
+        monkeypatch.delenv("LITELLM_MODEL", raising=False)
+        monkeypatch.delenv("MEMORY_DIR", raising=False)
+        #endregion
+
+        #region Act
+        config, _, _ = load_config()
+        #endregion
+
+        #region Assert
+        assert config.llm.provider == "ollama"
+        assert config.llm.model == "llama3.1"
+        #endregion
+
+    def test_env_file_in_parent_directory_found(self, tmp_dir, monkeypatch):
+        #region Arrange
+        deploy_dir = tmp_dir / "deploy"
+        subdir = deploy_dir / "subdir"
+        subdir.mkdir(parents=True)
+        (deploy_dir / ".env").write_text(
+            "LITELLM_API_KEY=sk-parent-dir\n", encoding="utf-8"
+        )
+        (deploy_dir / "config.yaml").write_text(
+            "llm:\n  provider: ollama\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(subdir)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_dir / "no_xdg"))
+        monkeypatch.delenv("GRAPH_RAG_CONFIG", raising=False)
+        monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+        #endregion
+
+        #region Act
+        config, _, _ = load_config(str(deploy_dir / "config.yaml"))
+        #endregion
+
+        #region Assert
+        assert config.llm.api_key == "sk-parent-dir"
+        #endregion
+
+    def test_env_file_embedding_vars_loaded(self, tmp_dir, monkeypatch):
+        #region Arrange
+        deploy_dir = tmp_dir / "deploy"
+        deploy_dir.mkdir()
+        (deploy_dir / ".env").write_text(
+            "EMBEDDING_PROVIDER=openai\n"
+            "EMBEDDING_MODEL=text-embedding-3-small\n"
+            "EMBEDDING_API_KEY=sk-emb-test\n"
+            "EMBEDDING_BASE_URL=https://custom.example.com\n",
+            encoding="utf-8",
+        )
+        (deploy_dir / "config.yaml").write_text(
+            "embedding:\n  provider: local\n  model: all-MiniLM-L6-v2\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(deploy_dir)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_dir / "no_xdg"))
+        monkeypatch.delenv("GRAPH_RAG_CONFIG", raising=False)
+        for v in ("EMBEDDING_PROVIDER", "EMBEDDING_MODEL",
+                  "EMBEDDING_API_KEY", "EMBEDDING_BASE_URL"):
+            monkeypatch.delenv(v, raising=False)
+        #endregion
+
+        #region Act
+        config, _, _ = load_config()
+        #endregion
+
+        #region Assert
+        assert config.embedding.provider == "openai"
+        assert config.embedding.model == "text-embedding-3-small"
+        assert config.embedding.api_key == "sk-emb-test"
+        assert config.embedding.base_url == "https://custom.example.com"
         #endregion
