@@ -4,6 +4,7 @@ import json
 
 from graph_rag.ingest.entity_extractor import (
     EntityExtractor,
+    _is_retryable_error,
     _parse_llm_response,
 )
 from graph_rag.models import Chunk
@@ -143,6 +144,176 @@ class TestEntityExtractor:
         assert node is not None
         assert c1.chunk_id in node.get("source_chunks", [])
         assert c2.chunk_id in node.get("source_chunks", [])
+        #endregion
+
+
+class TestIsRetryableError:
+    """Tests for _is_retryable_error()."""
+
+    def test_resource_exhausted_is_retryable(self):
+        #region Arrange
+        err = Exception("APIError: OpenrouterException - ResourceExhausted: Worker local total request limit reached (37/32)")
+        #endregion
+
+        #region Act
+        result = _is_retryable_error(err)
+        #endregion
+
+        #region Assert
+        assert result is True
+        #endregion
+
+    def test_rate_limit_429_is_retryable(self):
+        #region Arrange
+        err = Exception("RateLimitError: 429 too many requests")
+        #endregion
+
+        #region Act
+        result = _is_retryable_error(err)
+        #endregion
+
+        #region Assert
+        assert result is True
+        #endregion
+
+    def test_auth_error_is_not_retryable(self):
+        #region Arrange
+        err = Exception("401 unauthorized - invalid api key")
+        #endregion
+
+        #region Act
+        result = _is_retryable_error(err)
+        #endregion
+
+        #region Assert
+        assert result is False
+        #endregion
+
+    def test_generic_error_is_not_retryable(self):
+        #region Arrange
+        err = ValueError("something went wrong")
+        #endregion
+
+        #region Act
+        result = _is_retryable_error(err)
+        #endregion
+
+        #region Assert
+        assert result is False
+        #endregion
+
+
+class TestRetryWrapper:
+    """Tests for _call_llm retry wrapper on retryable errors (litellm path).
+
+    Uses llm_callable to simulate the retryable error — the wrapper retry
+    applies to the litellm path, so we mock litellm.completion via patch.
+    """
+
+    def test_retries_on_resource_exhausted_then_succeeds(self, graph_store):
+        #region Arrange
+        call_count = {"n": 0}
+
+        class FakeAPIError(Exception):
+            pass
+
+        def fake_completion(**kwargs):
+            call_count["n"] += 1
+            if call_count["n"] < 3:
+                raise FakeAPIError("ResourceExhausted: Worker local total request limit reached (37/32)")
+
+            class FakeMessage:
+                content = '{"entities": [], "relations": []}'
+            class FakeChoice:
+                message = FakeMessage()
+            class FakeResponse:
+                choices = [FakeChoice()]
+            return FakeResponse()
+
+        extractor = EntityExtractor(
+            graph_store,
+            max_retries=3,
+            retry_base_delay=0.01,
+        )
+        #endregion
+
+        #region Act
+        import graph_rag.ingest.entity_extractor as ee_module
+        from unittest.mock import patch
+
+        with patch.object(ee_module.litellm, "completion", side_effect=fake_completion) if hasattr(ee_module, "litellm") else patch("litellm.completion", side_effect=fake_completion):
+            response = extractor._call_llm("sys", "usr")
+        #endregion
+
+        #region Assert
+        assert call_count["n"] == 3
+        #endregion
+
+    def test_raises_after_max_retries_on_retryable(self, graph_store):
+        #region Arrange
+        call_count = {"n": 0}
+
+        class FakeAPIError(Exception):
+            pass
+
+        def always_fails(**kwargs):
+            call_count["n"] += 1
+            raise FakeAPIError("ResourceExhausted: rate limit reached")
+
+        extractor = EntityExtractor(
+            graph_store,
+            max_retries=2,
+            retry_base_delay=0.01,
+        )
+        #endregion
+
+        #region Act
+        raised = False
+        from unittest.mock import patch
+
+        with patch("litellm.completion", side_effect=always_fails):
+            try:
+                extractor._call_llm("sys", "usr")
+            except Exception as e:
+                raised = True
+                assert "ResourceExhausted" in str(e)
+        #endregion
+
+        #region Assert
+        assert raised is True
+        assert call_count["n"] == 3  # initial + 2 retries
+        #endregion
+
+    def test_no_retry_on_non_retryable_error(self, graph_store):
+        #region Arrange
+        call_count = {"n": 0}
+
+        def auth_failure(**kwargs):
+            call_count["n"] += 1
+            raise Exception("401 unauthorized - invalid api key")
+
+        extractor = EntityExtractor(
+            graph_store,
+            max_retries=3,
+            retry_base_delay=0.01,
+        )
+        #endregion
+
+        #region Act
+        raised = False
+        from unittest.mock import patch
+
+        with patch("litellm.completion", side_effect=auth_failure):
+            try:
+                extractor._call_llm("sys", "usr")
+            except Exception as e:
+                raised = True
+                assert "401" in str(e)
+        #endregion
+
+        #region Assert
+        assert raised is True
+        assert call_count["n"] == 1  # no retries
         #endregion
 
 

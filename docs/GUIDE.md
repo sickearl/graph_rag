@@ -596,7 +596,8 @@ extraction:
   enabled: true             # true: full hybrid (vector + entity graph)
                             # false: vector-only mode (no LLM, fast ingestion)
   fail_gracefully: true     # if true, errors don't crash ingestion
-  max_retries: 3            # retries on rate limit / transient errors (delegated to litellm)
+  max_retries: 3            # retries on rate limit / transient errors (litellm + our wrapper)
+  retry_base_delay: 2.0     # base delay (seconds) for our exponential backoff
   rate_limit_delay: 0.0     # delay (seconds) between LLM calls; set >0 for free-tier models
 
 annotations:
@@ -930,7 +931,7 @@ generate hundreds of calls, which may exceed rate limits on free-tier or
 shared models (e.g. OpenRouter `:free` models typically allow ~32 concurrent
 requests).
 
-Two mechanisms mitigate this:
+Three mechanisms mitigate this:
 
 1. **Litellm retry** — `max_retries` is passed directly to
    `litellm.completion()`, which delegates to the OpenAI client's built-in
@@ -939,7 +940,16 @@ Two mechanisms mitigate this:
    timeouts. The backoff timing is managed by litellm and respects
    `Retry-After` headers sent by the server.
 
-2. **Delay between calls** — `rate_limit_delay` adds a fixed delay (in
+2. **Our wrapper retry** — some providers (e.g. OpenRouter/Nvidia)
+   return `ResourceExhausted` as a generic `APIError` instead of a
+   standard `RateLimitError`. Litellm's built-in retry doesn't recognize
+   these, so we add a wrapper that catches them and retries with our own
+   exponential backoff (`retry_base_delay * 2^attempt`). The wrapper
+   fires **after** litellm exhausts its own retries. To add new
+   non-retried exceptions, append to `_RETRYABLE_PATTERNS` in
+   `entity_extractor.py`.
+
+3. **Delay between calls** — `rate_limit_delay` adds a fixed delay (in
    seconds) between consecutive LLM calls during extraction. Set to `0.0`
    (default) for local models with no limits, or `1.0`–`2.0` for free-tier
    remote models.
@@ -947,6 +957,7 @@ Two mechanisms mitigate this:
 ```yaml
 extraction:
   max_retries: 3
+  retry_base_delay: 2.0   # our wrapper backoff (litellm uses its own)
   rate_limit_delay: 1.0   # 1s between calls → 261 chunks ≈ 4.5 min
 ```
 

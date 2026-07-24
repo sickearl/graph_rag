@@ -110,6 +110,7 @@ class ToolContext:
                 base_url=llm_cfg.base_url,
                 timeout=llm_cfg.timeout,
                 max_retries=ext_cfg.max_retries,
+                retry_base_delay=ext_cfg.retry_base_delay,
                 rate_limit_delay=ext_cfg.rate_limit_delay,
                 suppress_debug_info=llm_cfg.suppress_debug_info,
             )
@@ -136,6 +137,7 @@ class ToolContext:
                 base_url=llm_cfg.base_url,
                 timeout=llm_cfg.timeout,
                 max_retries=ext_cfg.max_retries,
+                retry_base_delay=ext_cfg.retry_base_delay,
                 suppress_debug_info=llm_cfg.suppress_debug_info,
             )
         return self._annotator

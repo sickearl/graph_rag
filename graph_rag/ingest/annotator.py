@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime
 from typing import Callable, Optional
 
-from graph_rag.ingest.entity_extractor import _is_auth_error
+from graph_rag.ingest.entity_extractor import _is_auth_error, _is_retryable_error
 from graph_rag.models import Entity, Relation
 from graph_rag.store.graph_store import GraphStore
 
@@ -121,6 +122,7 @@ class Annotator:
         base_url: Optional[str] = None,
         timeout: int = 300,
         max_retries: int = 3,
+        retry_base_delay: float = 2.0,
         suppress_debug_info: bool = True,
     ):
         self._graph = graph_store
@@ -131,13 +133,23 @@ class Annotator:
         self._base_url = base_url
         self._timeout = timeout
         self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay
         self._suppress_debug_info = suppress_debug_info
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Call the LLM (or mock) and return the response text.
 
-        Retries are delegated to litellm (which uses the OpenAI client's
-        built-in retry with exponential backoff + jitter).
+        Two layers of retry cooperate:
+
+        1. **litellm internal** — ``max_retries`` is passed to
+           ``litellm.completion()`` so the OpenAI client retries standard
+           HTTP 429/5xx/timeout/connection errors.
+
+        2. **Our wrapper** — after litellm exhausts its retries, if the
+           error matches ``_is_retryable_error`` (e.g. ``ResourceExhausted``
+           returned as generic ``APIError``), we retry with our own
+           exponential backoff. See ``_RETRYABLE_PATTERNS`` in
+           ``entity_extractor`` for the extensible pattern list.
         """
         if self._llm_callable is not None:
             return self._llm_callable(system_prompt, user_prompt)
@@ -146,18 +158,31 @@ class Annotator:
         litellm.suppress_debug_info = self._suppress_debug_info
         model_str = f"{self._provider}/{self._model}" if self._provider else self._model
 
-        response = litellm.completion(
-            model=model_str,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            api_key=self._api_key,
-            api_base=self._base_url,
-            timeout=self._timeout,
-            max_retries=self._max_retries,
-        )
-        return response.choices[0].message.content or ""
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = litellm.completion(
+                    model=model_str,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    api_key=self._api_key,
+                    api_base=self._base_url,
+                    timeout=self._timeout,
+                    max_retries=self._max_retries,
+                )
+                return response.choices[0].message.content or ""
+            except Exception as e:
+                if attempt < self._max_retries and _is_retryable_error(e):
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    print(
+                        f"{datetime.now():%H:%M:%S} [RETRY] {type(e).__name__}, "
+                        f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
 
     def validate_llm(self) -> tuple[bool, str]:
         """Ping the LLM with a minimal prompt to validate the API key.

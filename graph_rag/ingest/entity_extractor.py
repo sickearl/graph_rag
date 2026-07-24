@@ -36,6 +36,40 @@ def _is_auth_error(error: Exception) -> bool:
     ))
 
 
+# ── Retryable error patterns ──────────────────────────────────────────────
+# litellm delegates retries to the OpenAI client, which handles standard
+# HTTP 429/5xx/timeout/connection errors.  However, some providers return
+# rate-limit / resource-exhaustion conditions as generic ``APIError`` (not
+# ``RateLimitError``), so litellm's built-in retry never fires.
+#
+# This list catches those gaps.  When a new exception is found where litellm
+# does not retry, add its signature here — the retry policy (``max_retries``,
+# ``retry_base_delay``) is applied uniformly.
+_RETRYABLE_PATTERNS = (
+    "resourceexhausted",
+    "rate limit",
+    "rate_limit",
+    "429",
+    "too many requests",
+    "exhausted",
+    "worker local total request limit",
+)
+
+
+def _is_retryable_error(error: Exception) -> bool:
+    """Check if an error is worth retrying after litellm's own retries fail.
+
+    Catches rate-limit / resource-exhaustion errors that litellm's built-in
+    retry doesn't handle (e.g. OpenRouter/Nvidia ``ResourceExhausted``
+    returned as generic ``APIError`` instead of ``RateLimitError``).
+
+    To add a new non-retried exception, append its signature to
+    ``_RETRYABLE_PATTERNS`` above.
+    """
+    error_str = str(error).lower()
+    return any(s in error_str for s in _RETRYABLE_PATTERNS)
+
+
 EXTRACTION_PROMPT = """You are a documentation analysis assistant. Extract entities and their relationships from the following documentation chunk.
 
 Return ONLY valid JSON with this structure (no markdown, no explanation):
@@ -122,6 +156,7 @@ class EntityExtractor:
         base_url: Optional[str] = None,
         timeout: int = 300,
         max_retries: int = 3,
+        retry_base_delay: float = 2.0,
         rate_limit_delay: float = 0.0,
         suppress_debug_info: bool = True,
     ):
@@ -133,15 +168,29 @@ class EntityExtractor:
         self._base_url = base_url
         self._timeout = timeout
         self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay
         self._rate_limit_delay = rate_limit_delay
         self._suppress_debug_info = suppress_debug_info
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Call the LLM (or mock) and return the response text.
 
-        Retries are delegated to litellm (which uses the OpenAI client's
-        built-in retry with exponential backoff + jitter). Per-chunk
-        fault tolerance is handled by ``extract_from_chunks``.
+        Two layers of retry cooperate:
+
+        1. **litellm internal** — ``max_retries`` is passed to
+           ``litellm.completion()`` so the OpenAI client retries standard
+           HTTP 429/5xx/timeout/connection errors with exponential backoff +
+           jitter (0.5s → 8.0s cap).
+
+        2. **Our wrapper** — after litellm exhausts its retries, if the
+           error matches ``_is_retryable_error`` (e.g. ``ResourceExhausted``
+           returned as generic ``APIError`` that litellm doesn't classify
+           as ``RateLimitError``), we retry with our own exponential
+           backoff. To add new non-retried exceptions, append to
+           ``_RETRYABLE_PATTERNS``.
+
+        Per-chunk fault tolerance (log + skip) is handled by
+        ``extract_from_chunks``.
         """
         if self._llm_callable is not None:
             return self._llm_callable(system_prompt, user_prompt)
@@ -150,18 +199,31 @@ class EntityExtractor:
         litellm.suppress_debug_info = self._suppress_debug_info
         model_str = f"{self._provider}/{self._model}" if self._provider else self._model
 
-        response = litellm.completion(
-            model=model_str,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            api_key=self._api_key,
-            api_base=self._base_url,
-            timeout=self._timeout,
-            max_retries=self._max_retries,
-        )
-        return response.choices[0].message.content or ""
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = litellm.completion(
+                    model=model_str,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    api_key=self._api_key,
+                    api_base=self._base_url,
+                    timeout=self._timeout,
+                    max_retries=self._max_retries,
+                )
+                return response.choices[0].message.content or ""
+            except Exception as e:
+                if attempt < self._max_retries and _is_retryable_error(e):
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    print(
+                        f"{datetime.now():%H:%M:%S} [RETRY] {type(e).__name__}, "
+                        f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
 
     def validate_llm(self) -> tuple[bool, str]:
         """Ping the LLM with a minimal prompt to validate the API key.

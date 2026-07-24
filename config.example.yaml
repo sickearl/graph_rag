@@ -56,7 +56,8 @@ retrieval:
 extraction:
   enabled: true                 # set false to skip LLM entity extraction
   fail_gracefully: true         # if true, errors don't crash ingestion
-  max_retries: 3                # retries on rate limit / transient errors (delegated to litellm)
+  max_retries: 3                # retries on rate limit / transient errors (litellm + our wrapper)
+  retry_base_delay: 2.0         # base delay (seconds) for our exponential backoff
   rate_limit_delay: 0.0         # delay (seconds) between LLM calls; set >0 for free-tier models
 
 mcp:
