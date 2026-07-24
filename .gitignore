@@ -35,3 +35,5 @@ Thumbs.db
 .coverage
 htmlcov/
 /config.yaml
+# Added by code-review-graph
+.code-review-graph/

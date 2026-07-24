@@ -34,8 +34,9 @@ The memory store (vector DB, graph, source registry) lives at the path configure
 in `config.yaml: storage.memory_dir`. When that is `null`, it falls back to
 `<project_dir>/memory/`. Override via the `MEMORY_DIR` environment variable.
 
-## Configuration
+## Documentation
 
-See `config.yaml` for all options, or `docs/GUIDE.md` for the full
-documentation (CLI, MCP tools, annotations, environment variables,
-provider examples).
+- `docs/GUIDE.md` — User guide: configuration, CLI, MCP tools, annotations,
+  environment variables, provider examples.
+- `docs/DEVELOPER.md` — Developer guide: architecture, data flow, store
+  backends, retry system, testing, how to extend the codebase.
