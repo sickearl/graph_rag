@@ -123,6 +123,7 @@ class Annotator:
         timeout: int = 300,
         max_retries: int = 3,
         retry_base_delay: float = 2.0,
+        suppress_debug_info: bool = True,
     ):
         self._graph = graph_store
         self._llm_callable = llm_callable
@@ -133,6 +134,7 @@ class Annotator:
         self._timeout = timeout
         self._max_retries = max_retries
         self._retry_base_delay = retry_base_delay
+        self._suppress_debug_info = suppress_debug_info
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Call the LLM (or mock) and return the response text.
@@ -161,6 +163,7 @@ class Annotator:
             return ""
 
         import litellm
+        litellm.suppress_debug_info = self._suppress_debug_info
         model_str = f"{self._provider}/{self._model}" if self._provider else self._model
 
         for attempt in range(self._max_retries + 1):

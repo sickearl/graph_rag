@@ -28,6 +28,7 @@ class LLMConfig(BaseModel):
     base_url: Optional[str] = "http://localhost:11434"
     api_key: Optional[str] = None
     timeout: int = 300
+    suppress_debug_info: bool = True
 
 
 class EmbeddingConfig(BaseModel):

@@ -17,11 +17,12 @@
 # Nested dicts are merged recursively; lists (e.g. sources.local) are replaced.
 
 llm:
-  provider: ollama              # ollama | openai | azure | anthropic | gemini
+  provider: ollama              # ollama | openai | azure | anthropic | openrouter | gemini
   model: llama3.1
   base_url: http://localhost:11434
   api_key: null
   timeout: 300
+  suppress_debug_info: true     # silence litellm stdout noise (Provider List, Give Feedback)
 
 embedding:
   provider: sentence-transformers  # sentence-transformers | openai | azure | cohere | ...
