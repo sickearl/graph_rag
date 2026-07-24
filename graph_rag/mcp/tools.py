@@ -28,9 +28,10 @@ from graph_rag.ingest.entity_extractor import EntityExtractor
 from graph_rag.ingest.parser import detect_source_type, parse_file
 from graph_rag.ingest.reconciler import AnnotationReconciler
 from graph_rag.ingest.references import ReferenceExtractor
-from graph_rag.models import Annotation, DocNode
+from graph_rag.models import Annotation, Chunk, DocNode
 from graph_rag.retrieval.hybrid import HybridRetriever
 from graph_rag.store.annotation_store import AnnotationStore
+from graph_rag.store.failed_chunks import FailedChunkStore
 from graph_rag.store.graph_store import GraphStore
 from graph_rag.store.registry import Registry
 from graph_rag.store.vector_store import VectorStore
@@ -56,6 +57,7 @@ class ToolContext:
         self._annotation_store: Optional[AnnotationStore] = None
         self._annotator: Optional[Annotator] = None
         self._reconciler: Optional[AnnotationReconciler] = None
+        self._failed_chunk_store: Optional[FailedChunkStore] = None
 
     @property
     def vector_store(self) -> VectorStore:
@@ -147,6 +149,14 @@ class ToolContext:
         return self._reconciler
 
     @property
+    def failed_chunk_store(self) -> FailedChunkStore:
+        if self._failed_chunk_store is None:
+            self._failed_chunk_store = FailedChunkStore(
+                failed_chunks_path=self.config.storage.failed_chunks_path,
+            )
+        return self._failed_chunk_store
+
+    @property
     def retriever(self) -> HybridRetriever:
         if self._retriever is None:
             self._retriever = HybridRetriever(
@@ -171,6 +181,25 @@ class ToolContext:
         if p.is_dir():
             return sorted(p.glob(glob_pattern))
         return []
+
+    def _reconstruct_chunk(self, chunk_id: str) -> Optional[Chunk]:
+        """Reconstruct a Chunk object from a graph store node.
+
+        Used by retry_extraction to re-run entity extraction on chunks
+        that are already in the graph store but lack entity/mention edges.
+        """
+        node = self.graph_store.get_node(chunk_id)
+        if not node or node.get("node_type") != "chunk":
+            return None
+        return Chunk(
+            chunk_id=chunk_id,
+            doc_id="",
+            source_path=node.get("source_path", ""),
+            heading_path=node.get("heading_path", []),
+            content=node.get("content", ""),
+            line_start=node.get("line_start", 0),
+            line_end=node.get("line_end", 0),
+        )
 
     def _ingest_doc(self, doc: DocNode, source_name: str) -> int:
         """Ingest a single DocNode: chunk, embed, index, extract entities."""
@@ -291,6 +320,24 @@ class ToolContext:
 
         self.graph_store.save()
         self.registry.update_source_ingested(source_name, docs_ingested)
+
+        # Persist failed chunk IDs for later retry (replace mode).
+        if self.config.extraction.enabled and all_chunks:
+            failed_entries = [
+                {
+                    "chunk_id": cid,
+                    "source": source_name,
+                    "source_path": next(
+                        (c.source_path for c in all_chunks if c.chunk_id == cid),
+                        "",
+                    ),
+                    "failed_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                for cid in failed_chunks
+            ]
+            self.failed_chunk_store.save(failed_entries)
+        else:
+            self.failed_chunk_store.clear()
 
         failed = len(failures)
         skipped = len(files) - docs_ingested - failed
@@ -488,6 +535,24 @@ def fetch_doc(ctx: ToolContext, url: str, source_name: str = "web") -> dict:
         )
     ctx.graph_store.save()
     ctx.registry.update_source_ingested(source_name, 1)
+
+    # Persist failed chunk IDs for later retry (replace mode).
+    if ctx.config.extraction.enabled:
+        failed_entries = [
+            {
+                "chunk_id": cid,
+                "source": source_name,
+                "source_path": next(
+                    (c.source_path for c in chunks if c.chunk_id == cid),
+                    "",
+                ),
+                "failed_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            for cid in failed_chunks
+        ]
+        ctx.failed_chunk_store.save(failed_entries)
+    else:
+        ctx.failed_chunk_store.clear()
 
     return {
         "url": url,
@@ -841,6 +906,153 @@ def resolve_annotation(
     return {"error": f"Unknown action: {action}. Use 'relink', 'keep_orphaned', or 'delete'."}
 
 
+def retry_extraction(ctx: ToolContext, source: Optional[str] = None) -> dict:
+    """Retry entity extraction for chunks that failed in a previous ingestion.
+
+    Reads the failed-chunks file, reconstructs Chunk objects from the graph
+    store, and re-runs entity extraction. Chunks that succeed are removed
+    from the failed-chunks file; those that fail again remain.
+
+    Args:
+        ctx: The tool context.
+        source: Optional source name filter. If None, retries all sources.
+
+    Returns:
+        Dict with retry summary: total_failed, retried, succeeded,
+        still_failed, entities/relations counts, extraction_status.
+    """
+    entries = ctx.failed_chunk_store.load()
+    if not entries:
+        return {
+            "total_failed": 0,
+            "retried": 0,
+            "succeeded": 0,
+            "still_failed": 0,
+            "entities_extracted": 0,
+            "relations_extracted": 0,
+            "extraction_status": "no_failed_chunks",
+            "still_failed_ids": [],
+        }
+
+    if source:
+        entries = [e for e in entries if e.get("source") == source]
+
+    if not entries:
+        return {
+            "total_failed": 0,
+            "retried": 0,
+            "succeeded": 0,
+            "still_failed": 0,
+            "entities_extracted": 0,
+            "relations_extracted": 0,
+            "extraction_status": "no_failed_chunks",
+            "still_failed_ids": [],
+        }
+
+    if not ctx.config.extraction.enabled:
+        return {
+            "total_failed": len(entries),
+            "retried": 0,
+            "succeeded": 0,
+            "still_failed": len(entries),
+            "entities_extracted": 0,
+            "relations_extracted": 0,
+            "extraction_status": "disabled",
+            "still_failed_ids": [e["chunk_id"] for e in entries][:20],
+        }
+
+    # Validate LLM auth before retrying.
+    print(f"{datetime.now():%H:%M:%S} Validating LLM API key for retry...", flush=True)
+    ok, err_msg = ctx.entity_extractor.validate_llm()
+    if not ok:
+        print(f"{datetime.now():%H:%M:%S} [AUTH_ERROR] {err_msg}", flush=True)
+        return {
+            "total_failed": len(entries),
+            "retried": 0,
+            "succeeded": 0,
+            "still_failed": len(entries),
+            "entities_extracted": 0,
+            "relations_extracted": 0,
+            "extraction_status": "auth_error",
+            "still_failed_ids": [e["chunk_id"] for e in entries][:20],
+        }
+    print(f"{datetime.now():%H:%M:%S} LLM API key valid.", flush=True)
+
+    # Reconstruct Chunk objects from graph store.
+    chunks_to_retry: list[Chunk] = []
+    skipped_ids: list[str] = []
+    for entry in entries:
+        chunk = ctx._reconstruct_chunk(entry["chunk_id"])
+        if chunk is None:
+            skipped_ids.append(entry["chunk_id"])
+            print(
+                f"{datetime.now():%H:%M:%S} [SKIP] {entry['chunk_id']} "
+                f"not found in graph store (removed?)",
+                flush=True,
+            )
+        else:
+            chunks_to_retry.append(chunk)
+
+    if not chunks_to_retry:
+        ctx.failed_chunk_store.clear()
+        return {
+            "total_failed": len(entries),
+            "retried": 0,
+            "succeeded": 0,
+            "still_failed": 0,
+            "skipped": len(skipped_ids),
+            "entities_extracted": 0,
+            "relations_extracted": 0,
+            "extraction_status": "no_valid_chunks",
+            "still_failed_ids": [],
+        }
+
+    print(
+        f"{datetime.now():%H:%M:%S} Retrying extraction for "
+        f"{len(chunks_to_retry)} chunk(s)...",
+        flush=True,
+    )
+
+    total_ent, total_rel, still_failed = ctx.entity_extractor.extract_from_chunks(
+        chunks_to_retry
+    )
+
+    ctx.graph_store.save()
+
+    # Update failed-chunks file: keep only those still failing.
+    if still_failed:
+        still_failed_set = set(still_failed)
+        remaining_entries = [
+            e for e in entries
+            if e["chunk_id"] in still_failed_set
+        ]
+        ctx.failed_chunk_store.save(remaining_entries)
+        extraction_status = "partial" if total_ent > 0 else "failed"
+    else:
+        ctx.failed_chunk_store.clear()
+        extraction_status = "ok"
+
+    succeeded = len(chunks_to_retry) - len(still_failed)
+
+    print(
+        f"{datetime.now():%H:%M:%S} Retry: {succeeded} succeeded, "
+        f"{len(still_failed)} still failed",
+        flush=True,
+    )
+
+    return {
+        "total_failed": len(entries),
+        "retried": len(chunks_to_retry),
+        "succeeded": succeeded,
+        "still_failed": len(still_failed),
+        "skipped": len(skipped_ids),
+        "entities_extracted": total_ent,
+        "relations_extracted": total_rel,
+        "extraction_status": extraction_status,
+        "still_failed_ids": still_failed[:20],
+    }
+
+
 TOOL_REGISTRY = {
     "search_docs": search_docs,
     "get_doc": get_doc,
@@ -854,4 +1066,5 @@ TOOL_REGISTRY = {
     "list_annotations": list_annotations,
     "get_annotations": get_annotations,
     "resolve_annotation": resolve_annotation,
+    "retry_extraction": retry_extraction,
 }

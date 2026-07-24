@@ -247,6 +247,24 @@ def create_server(config_path: Optional[str] = None, host: Optional[str] = None)
         )
         return json.dumps(result, ensure_ascii=False, indent=2)
 
+    @server.tool()
+    def retry_extraction(source: str = "") -> str:
+        """Retry entity extraction for chunks that failed in a previous ingestion.
+
+        Reads the failed-chunks file, reconstructs Chunk objects from the
+        graph store, and re-runs entity extraction. Chunks that succeed are
+        removed from the failed-chunks file; those that fail again remain.
+
+        Args:
+            source: Optional source name to filter. Empty for all sources.
+
+        Returns:
+            JSON string with retry summary.
+        """
+        src = source if source else None
+        result = TOOL_REGISTRY["retry_extraction"](ctx, src)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
     return server, ctx
 
 

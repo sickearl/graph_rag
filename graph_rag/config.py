@@ -44,6 +44,7 @@ class StorageConfig(BaseModel):
     graph_path: Optional[str] = None
     registry_path: Optional[str] = None
     annotations_path: Optional[str] = None
+    failed_chunks_path: Optional[str] = None
 
 
 class ChunkingConfig(BaseModel):
@@ -306,5 +307,7 @@ def load_config(config_path: Optional[str | Path] = None) -> tuple[AppConfig, Pa
         config.storage.registry_path = str(memory_dir / "registry.db")
     if config.storage.annotations_path is None:
         config.storage.annotations_path = str(memory_dir / "annotations.json")
+    if config.storage.failed_chunks_path is None:
+        config.storage.failed_chunks_path = str(memory_dir / "failed_chunks.json")
 
     return config, project_dir, memory_dir

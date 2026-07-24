@@ -231,5 +231,18 @@ def reconcile() -> None:
             typer.echo("  → skipped\n")
 
 
+@app.command()
+def retry_extraction(
+    source: Optional[str] = typer.Option(None, help="Filter by source name"),
+) -> None:
+    """Retry entity extraction for chunks that failed in a previous ingestion."""
+    from graph_rag.mcp.tools import ToolContext, retry_extraction as retry_fn
+
+    config, project_dir, memory_dir = _load()
+    ctx = ToolContext(config, project_dir, memory_dir)
+    result = retry_fn(ctx, source)
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+
+
 if __name__ == "__main__":
     app()
