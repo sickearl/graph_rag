@@ -4,7 +4,6 @@ import json
 
 from graph_rag.ingest.entity_extractor import (
     EntityExtractor,
-    _is_transient_error,
     _parse_llm_response,
 )
 from graph_rag.models import Chunk
@@ -147,169 +146,6 @@ class TestEntityExtractor:
         #endregion
 
 
-class TestIsTransientError:
-    """Tests for _is_transient_error()."""
-
-    def test_timeout_is_transient(self):
-        #region Arrange
-        class FakeTimeout(Exception):
-            pass
-        err = FakeTimeout("Connection timed out")
-        #endregion
-
-        #region Act
-        result = _is_transient_error(err)
-        #endregion
-
-        #region Assert
-        assert result is True
-        #endregion
-
-    def test_connection_reset_is_transient(self):
-        #region Arrange
-        err = Exception("peer closed connection without sending complete message body")
-        #endregion
-
-        #region Act
-        result = _is_transient_error(err)
-        #endregion
-
-        #region Assert
-        assert result is True
-        #endregion
-
-    def test_5xx_is_transient(self):
-        #region Arrange
-        err = Exception("503 service unavailable")
-        #endregion
-
-        #region Act
-        result = _is_transient_error(err)
-        #endregion
-
-        #region Assert
-        assert result is True
-        #endregion
-
-    def test_auth_error_is_not_transient(self):
-        #region Arrange
-        err = Exception("401 unauthorized - invalid api key")
-        #endregion
-
-        #region Act
-        result = _is_transient_error(err)
-        #endregion
-
-        #region Assert
-        assert result is False
-        #endregion
-
-    def test_generic_error_is_not_transient(self):
-        #region Arrange
-        err = ValueError("something went wrong")
-        #endregion
-
-        #region Act
-        result = _is_transient_error(err)
-        #endregion
-
-        #region Assert
-        assert result is False
-        #endregion
-
-
-class TestRetryOnTransient:
-    """Tests for _call_llm retry behavior with transient errors."""
-
-    def test_retries_on_transient_then_succeeds(self, graph_store):
-        #region Arrange
-        call_count = {"n": 0}
-
-        def flaky_callable(system_prompt: str, user_prompt: str) -> str:
-            call_count["n"] += 1
-            if call_count["n"] < 3:
-                raise Exception("peer closed connection without sending complete message body")
-            from tests.conftest import MOCK_LLM_RESPONSE
-            return MOCK_LLM_RESPONSE
-
-        extractor = EntityExtractor(
-            graph_store,
-            llm_callable=flaky_callable,
-            max_retries=3,
-            retry_base_delay=0.01,
-        )
-        #endregion
-
-        #region Act
-        response = extractor._call_llm("sys", "usr")
-        #endregion
-
-        #region Assert
-        assert call_count["n"] == 3
-        assert "OIDC" in response
-        #endregion
-
-    def test_raises_after_max_retries_on_transient(self, graph_store):
-        #region Arrange
-        call_count = {"n": 0}
-
-        def always_fails(system_prompt: str, user_prompt: str) -> str:
-            call_count["n"] += 1
-            raise Exception("connection reset by peer")
-
-        extractor = EntityExtractor(
-            graph_store,
-            llm_callable=always_fails,
-            max_retries=2,
-            retry_base_delay=0.01,
-        )
-        #endregion
-
-        #region Act
-        raised = False
-        try:
-            extractor._call_llm("sys", "usr")
-        except Exception as e:
-            raised = True
-            assert "connection reset" in str(e)
-        #endregion
-
-        #region Assert
-        assert raised is True
-        assert call_count["n"] == 3  # initial + 2 retries
-        #endregion
-
-    def test_no_retry_on_non_transient(self, graph_store):
-        #region Arrange
-        call_count = {"n": 0}
-
-        def auth_failure(system_prompt: str, user_prompt: str) -> str:
-            call_count["n"] += 1
-            raise Exception("401 unauthorized - invalid api key")
-
-        extractor = EntityExtractor(
-            graph_store,
-            llm_callable=auth_failure,
-            max_retries=3,
-            retry_base_delay=0.01,
-        )
-        #endregion
-
-        #region Act
-        raised = False
-        try:
-            extractor._call_llm("sys", "usr")
-        except Exception as e:
-            raised = True
-            assert "401" in str(e)
-        #endregion
-
-        #region Assert
-        assert raised is True
-        assert call_count["n"] == 1  # no retries
-        #endregion
-
-
 class TestPerChunkFaultTolerance:
     """Tests for extract_from_chunks per-chunk fault tolerance."""
 
@@ -333,7 +169,6 @@ class TestPerChunkFaultTolerance:
             graph_store,
             llm_callable=fails_on_second,
             max_retries=0,
-            retry_base_delay=0.01,
         )
         #endregion
 
@@ -384,7 +219,6 @@ class TestPerChunkFaultTolerance:
             graph_store,
             llm_callable=always_fails,
             max_retries=0,
-            retry_base_delay=0.01,
         )
         #endregion
 

@@ -19,63 +19,6 @@ from graph_rag.models import Chunk, Entity, Relation
 from graph_rag.store.graph_store import GraphStore
 
 
-def _is_rate_limit_error(error: Exception) -> bool:
-    """Check if an error is a rate limit / resource exhaustion error."""
-    error_str = str(error).lower()
-    return any(s in error_str for s in (
-        "resourceexhausted",
-        "rate limit",
-        "rate_limit",
-        "429",
-        "too many requests",
-    ))
-
-
-def _is_transient_error(error: Exception) -> bool:
-    """Check if an error is a transient/network error worth retrying.
-
-    Catches timeouts, connection resets, incomplete reads, and 5xx server
-    errors. These are typically caused by temporary network issues or
-    upstream provider instability (especially common with free-tier
-    OpenRouter models).
-    """
-    error_str = str(error).lower()
-    error_type = type(error).__name__.lower()
-
-    # Network / connection transient errors
-    if any(s in error_str or s in error_type for s in (
-        "timeout",
-        "timed out",
-        "connection reset",
-        "connection aborted",
-        "connection error",
-        "connectionclosed",
-        "peer closed",
-        "incomplete",
-        "chunked read",
-        "readtimeout",
-        "connecttimeout",
-        "apiconnectionerror",
-        "apierror",
-    )):
-        return True
-
-    # 5xx server errors (generic check on message content)
-    if any(s in error_str for s in (
-        "500",
-        "502",
-        "503",
-        "504",
-        "bad gateway",
-        "service unavailable",
-        "gateway timeout",
-        "internal server error",
-    )):
-        return True
-
-    return False
-
-
 def _is_auth_error(error: Exception) -> bool:
     """Check if an error is an authentication / authorization error."""
     error_str = str(error).lower()
@@ -179,7 +122,6 @@ class EntityExtractor:
         base_url: Optional[str] = None,
         timeout: int = 300,
         max_retries: int = 3,
-        retry_base_delay: float = 2.0,
         rate_limit_delay: float = 0.0,
         suppress_debug_info: bool = True,
     ):
@@ -191,67 +133,35 @@ class EntityExtractor:
         self._base_url = base_url
         self._timeout = timeout
         self._max_retries = max_retries
-        self._retry_base_delay = retry_base_delay
         self._rate_limit_delay = rate_limit_delay
         self._suppress_debug_info = suppress_debug_info
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Call the LLM (or mock) and return the response text.
 
-        Retries on rate limit / transient network errors with exponential
-        backoff. Other errors (auth, bad request, etc.) are raised
-        immediately.
+        Retries are delegated to litellm (which uses the OpenAI client's
+        built-in retry with exponential backoff + jitter). Per-chunk
+        fault tolerance is handled by ``extract_from_chunks``.
         """
         if self._llm_callable is not None:
-            for attempt in range(self._max_retries + 1):
-                try:
-                    return self._llm_callable(system_prompt, user_prompt)
-                except Exception as e:
-                    is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
-                    if attempt < self._max_retries and is_retryable:
-                        reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
-                        delay = self._retry_base_delay * (2 ** attempt)
-                        print(
-                            f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
-                            f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
-                            flush=True,
-                        )
-                        time.sleep(delay)
-                        continue
-                    raise
-            # unreachable
-            return ""
+            return self._llm_callable(system_prompt, user_prompt)
 
         import litellm
         litellm.suppress_debug_info = self._suppress_debug_info
         model_str = f"{self._provider}/{self._model}" if self._provider else self._model
 
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = litellm.completion(
-                    model=model_str,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    api_key=self._api_key,
-                    api_base=self._base_url,
-                    timeout=self._timeout,
-                )
-                return response.choices[0].message.content or ""
-            except Exception as e:
-                is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
-                if attempt < self._max_retries and is_retryable:
-                    reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
-                    delay = self._retry_base_delay * (2 ** attempt)
-                    print(
-                        f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
-                        f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
-                        flush=True,
-                    )
-                    time.sleep(delay)
-                    continue
-                raise
+        response = litellm.completion(
+            model=model_str,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            api_key=self._api_key,
+            api_base=self._base_url,
+            timeout=self._timeout,
+            max_retries=self._max_retries,
+        )
+        return response.choices[0].message.content or ""
 
     def validate_llm(self) -> tuple[bool, str]:
         """Ping the LLM with a minimal prompt to validate the API key.

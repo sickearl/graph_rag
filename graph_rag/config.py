@@ -65,7 +65,6 @@ class ExtractionConfig(BaseModel):
     enabled: bool = True
     fail_gracefully: bool = True
     max_retries: int = 3
-    retry_base_delay: float = 2.0
     rate_limit_delay: float = 0.0
 
 

@@ -16,11 +16,10 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from datetime import datetime
 from typing import Callable, Optional
 
-from graph_rag.ingest.entity_extractor import _is_auth_error, _is_rate_limit_error, _is_transient_error
+from graph_rag.ingest.entity_extractor import _is_auth_error
 from graph_rag.models import Entity, Relation
 from graph_rag.store.graph_store import GraphStore
 
@@ -122,7 +121,6 @@ class Annotator:
         base_url: Optional[str] = None,
         timeout: int = 300,
         max_retries: int = 3,
-        retry_base_delay: float = 2.0,
         suppress_debug_info: bool = True,
     ):
         self._graph = graph_store
@@ -133,65 +131,33 @@ class Annotator:
         self._base_url = base_url
         self._timeout = timeout
         self._max_retries = max_retries
-        self._retry_base_delay = retry_base_delay
         self._suppress_debug_info = suppress_debug_info
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Call the LLM (or mock) and return the response text.
 
-        Retries on rate limit / transient network errors with exponential
-        backoff. Other errors (auth, bad request, etc.) are raised
-        immediately.
+        Retries are delegated to litellm (which uses the OpenAI client's
+        built-in retry with exponential backoff + jitter).
         """
         if self._llm_callable is not None:
-            for attempt in range(self._max_retries + 1):
-                try:
-                    return self._llm_callable(system_prompt, user_prompt)
-                except Exception as e:
-                    is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
-                    if attempt < self._max_retries and is_retryable:
-                        reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
-                        delay = self._retry_base_delay * (2 ** attempt)
-                        print(
-                            f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
-                            f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
-                            flush=True,
-                        )
-                        time.sleep(delay)
-                        continue
-                    raise
-            return ""
+            return self._llm_callable(system_prompt, user_prompt)
 
         import litellm
         litellm.suppress_debug_info = self._suppress_debug_info
         model_str = f"{self._provider}/{self._model}" if self._provider else self._model
 
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = litellm.completion(
-                    model=model_str,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    api_key=self._api_key,
-                    api_base=self._base_url,
-                    timeout=self._timeout,
-                )
-                return response.choices[0].message.content or ""
-            except Exception as e:
-                is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
-                if attempt < self._max_retries and is_retryable:
-                    reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
-                    delay = self._retry_base_delay * (2 ** attempt)
-                    print(
-                        f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
-                        f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
-                        flush=True,
-                    )
-                    time.sleep(delay)
-                    continue
-                raise
+        response = litellm.completion(
+            model=model_str,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            api_key=self._api_key,
+            api_base=self._base_url,
+            timeout=self._timeout,
+            max_retries=self._max_retries,
+        )
+        return response.choices[0].message.content or ""
 
     def validate_llm(self) -> tuple[bool, str]:
         """Ping the LLM with a minimal prompt to validate the API key.
