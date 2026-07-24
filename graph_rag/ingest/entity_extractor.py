@@ -31,6 +31,51 @@ def _is_rate_limit_error(error: Exception) -> bool:
     ))
 
 
+def _is_transient_error(error: Exception) -> bool:
+    """Check if an error is a transient/network error worth retrying.
+
+    Catches timeouts, connection resets, incomplete reads, and 5xx server
+    errors. These are typically caused by temporary network issues or
+    upstream provider instability (especially common with free-tier
+    OpenRouter models).
+    """
+    error_str = str(error).lower()
+    error_type = type(error).__name__.lower()
+
+    # Network / connection transient errors
+    if any(s in error_str or s in error_type for s in (
+        "timeout",
+        "timed out",
+        "connection reset",
+        "connection aborted",
+        "connection error",
+        "connectionclosed",
+        "peer closed",
+        "incomplete",
+        "chunked read",
+        "readtimeout",
+        "connecttimeout",
+        "apiconnectionerror",
+        "apierror",
+    )):
+        return True
+
+    # 5xx server errors (generic check on message content)
+    if any(s in error_str for s in (
+        "500",
+        "502",
+        "503",
+        "504",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "internal server error",
+    )):
+        return True
+
+    return False
+
+
 def _is_auth_error(error: Exception) -> bool:
     """Check if an error is an authentication / authorization error."""
     error_str = str(error).lower()
@@ -151,11 +196,29 @@ class EntityExtractor:
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Call the LLM (or mock) and return the response text.
 
-        Retries on rate limit / resource exhaustion errors with exponential
-        backoff. Other errors are raised immediately.
+        Retries on rate limit / transient network errors with exponential
+        backoff. Other errors (auth, bad request, etc.) are raised
+        immediately.
         """
         if self._llm_callable is not None:
-            return self._llm_callable(system_prompt, user_prompt)
+            for attempt in range(self._max_retries + 1):
+                try:
+                    return self._llm_callable(system_prompt, user_prompt)
+                except Exception as e:
+                    is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
+                    if attempt < self._max_retries and is_retryable:
+                        reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
+                        delay = self._retry_base_delay * (2 ** attempt)
+                        print(
+                            f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
+                            f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
+                            flush=True,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise
+            # unreachable
+            return ""
 
         import litellm
         model_str = f"{self._provider}/{self._model}" if self._provider else self._model
@@ -174,10 +237,12 @@ class EntityExtractor:
                 )
                 return response.choices[0].message.content or ""
             except Exception as e:
-                if attempt < self._max_retries and _is_rate_limit_error(e):
+                is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
+                if attempt < self._max_retries and is_retryable:
+                    reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
                     delay = self._retry_base_delay * (2 ** attempt)
                     print(
-                        f"{datetime.now():%H:%M:%S} [RETRY] Rate limited, "
+                        f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
                         f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
                         flush=True,
                     )
@@ -238,26 +303,42 @@ class EntityExtractor:
 
         return entities, relations
 
-    def extract_from_chunks(self, chunks: list[Chunk]) -> tuple[int, int]:
+    def extract_from_chunks(self, chunks: list[Chunk]) -> tuple[int, int, list[str]]:
         """Extract entities and relations from all chunks.
 
+        Per-chunk fault tolerance: if a chunk fails extraction after all
+        retries (transient errors, LLM failures, etc.), it is logged and
+        skipped. The remaining chunks are still processed.
+
         Returns:
-            (total_entities, total_relations) counts.
+            (total_entities, total_relations, failed_chunk_ids) where
+            failed_chunk_ids is the list of chunk IDs that could not be
+            extracted.
         """
         total_entities = 0
         total_relations = 0
+        failed_chunks: list[str] = []
         total = len(chunks)
         for i, chunk in enumerate(chunks):
-            entities, relations = self.extract_from_chunk(chunk)
-            total_entities += len(entities)
-            total_relations += len(relations)
+            try:
+                entities, relations = self.extract_from_chunk(chunk)
+                total_entities += len(entities)
+                total_relations += len(relations)
+            except Exception as e:
+                failed_chunks.append(chunk.chunk_id)
+                print(
+                    f"{datetime.now():%H:%M:%S} [CHUNK_FAILED] {chunk.chunk_id} "
+                    f"({chunk.source_path}): {type(e).__name__}: {str(e)[:200]}",
+                    flush=True,
+                )
             should_log = (total <= 50) or ((i + 1) % 10 == 0) or (i == total - 1)
             if should_log:
                 print(
                     f"{datetime.now():%H:%M:%S} [EXTRACT] {i + 1}/{total} — "
-                    f"entities={total_entities}, relations={total_relations}",
+                    f"entities={total_entities}, relations={total_relations}, "
+                    f"failed={len(failed_chunks)}",
                     flush=True,
                 )
             if self._rate_limit_delay and i < total - 1:
                 time.sleep(self._rate_limit_delay)
-        return total_entities, total_relations
+        return total_entities, total_relations, failed_chunks

@@ -252,13 +252,28 @@ class ToolContext:
             ref_edges = ref_ext.extract_from_chunks(all_chunks)
             if self.config.extraction.enabled:
                 try:
-                    ent_count, rel_count = self.entity_extractor.extract_from_chunks(all_chunks)
-                    extraction_status = "ok" if ent_count > 0 else "failed"
+                    ent_count, rel_count, failed_chunks = (
+                        self.entity_extractor.extract_from_chunks(all_chunks)
+                    )
+                    if failed_chunks:
+                        print(
+                            f"{datetime.now():%H:%M:%S} [EXTRACT_PARTIAL] "
+                            f"{len(failed_chunks)} chunk(s) failed extraction",
+                            flush=True,
+                        )
+                        extraction_status = "partial" if ent_count > 0 else "failed"
+                    else:
+                        extraction_status = "ok" if ent_count > 0 else "failed"
                 except Exception as e:
                     if self.config.extraction.fail_gracefully:
-                        print(f"{datetime.now():%H:%M:%S} [EXTRACT_WARNING] {type(e).__name__}: {str(e)[:300]}", flush=True)
+                        print(
+                            f"{datetime.now():%H:%M:%S} [EXTRACT_WARNING] "
+                            f"{type(e).__name__}: {str(e)[:300]}",
+                            flush=True,
+                        )
                         ent_count = 0
                         rel_count = 0
+                        failed_chunks = []
                         extraction_status = "failed"
                     else:
                         raise
@@ -266,10 +281,12 @@ class ToolContext:
                 extraction_status = "disabled"
                 ent_count = 0
                 rel_count = 0
+                failed_chunks = []
         else:
             ref_edges = 0
             ent_count = 0
             rel_count = 0
+            failed_chunks = []
             extraction_status = "no_chunks"
 
         self.graph_store.save()
@@ -277,7 +294,17 @@ class ToolContext:
 
         failed = len(failures)
         skipped = len(files) - docs_ingested - failed
-        print(f"{datetime.now():%H:%M:%S} Summary: {docs_ingested} ingested, {failed} failed, {skipped} skipped", flush=True)
+        print(
+            f"{datetime.now():%H:%M:%S} Summary: {docs_ingested} ingested, "
+            f"{failed} failed, {skipped} skipped",
+            flush=True,
+        )
+        print(
+            f"{datetime.now():%H:%M:%S} Extraction: {extraction_status} | "
+            f"entities: {ent_count}, relations: {rel_count}, "
+            f"chunks failed: {len(failed_chunks)}",
+            flush=True,
+        )
 
         return {
             "source": source_name,
@@ -287,6 +314,8 @@ class ToolContext:
             "reference_edges": ref_edges,
             "entities_extracted": ent_count,
             "relations_extracted": rel_count,
+            "chunks_failed_extraction": len(failed_chunks),
+            "failed_chunk_ids": failed_chunks[:20],
             "extraction_status": extraction_status,
             "failures": failures,
         }
@@ -450,7 +479,13 @@ def fetch_doc(ctx: ToolContext, url: str, source_name: str = "web") -> dict:
     chunks = ctx.chunker.chunk(doc)
     ref_ext = ReferenceExtractor(ctx.graph_store)
     ref_edges = ref_ext.extract_from_chunks(chunks)
-    ent_count, rel_count = ctx.entity_extractor.extract_from_chunks(chunks)
+    ent_count, rel_count, failed_chunks = ctx.entity_extractor.extract_from_chunks(chunks)
+    if failed_chunks:
+        print(
+            f"{datetime.now():%H:%M:%S} [EXTRACT_PARTIAL] "
+            f"{len(failed_chunks)} chunk(s) failed extraction",
+            flush=True,
+        )
     ctx.graph_store.save()
     ctx.registry.update_source_ingested(source_name, 1)
 
@@ -461,6 +496,8 @@ def fetch_doc(ctx: ToolContext, url: str, source_name: str = "web") -> dict:
         "reference_edges": ref_edges,
         "entities_extracted": ent_count,
         "relations_extracted": rel_count,
+        "chunks_failed_extraction": len(failed_chunks),
+        "failed_chunk_ids": failed_chunks[:20],
     }
 
 

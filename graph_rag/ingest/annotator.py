@@ -20,7 +20,7 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
-from graph_rag.ingest.entity_extractor import _is_auth_error, _is_rate_limit_error
+from graph_rag.ingest.entity_extractor import _is_auth_error, _is_rate_limit_error, _is_transient_error
 from graph_rag.models import Entity, Relation
 from graph_rag.store.graph_store import GraphStore
 
@@ -137,11 +137,28 @@ class Annotator:
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Call the LLM (or mock) and return the response text.
 
-        Retries on rate limit / resource exhaustion errors with exponential
-        backoff. Other errors are raised immediately.
+        Retries on rate limit / transient network errors with exponential
+        backoff. Other errors (auth, bad request, etc.) are raised
+        immediately.
         """
         if self._llm_callable is not None:
-            return self._llm_callable(system_prompt, user_prompt)
+            for attempt in range(self._max_retries + 1):
+                try:
+                    return self._llm_callable(system_prompt, user_prompt)
+                except Exception as e:
+                    is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
+                    if attempt < self._max_retries and is_retryable:
+                        reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
+                        delay = self._retry_base_delay * (2 ** attempt)
+                        print(
+                            f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
+                            f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
+                            flush=True,
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise
+            return ""
 
         import litellm
         model_str = f"{self._provider}/{self._model}" if self._provider else self._model
@@ -160,10 +177,12 @@ class Annotator:
                 )
                 return response.choices[0].message.content or ""
             except Exception as e:
-                if attempt < self._max_retries and _is_rate_limit_error(e):
+                is_retryable = _is_rate_limit_error(e) or _is_transient_error(e)
+                if attempt < self._max_retries and is_retryable:
+                    reason = "rate limited" if _is_rate_limit_error(e) else "transient error"
                     delay = self._retry_base_delay * (2 ** attempt)
                     print(
-                        f"{datetime.now():%H:%M:%S} [RETRY] Rate limited, "
+                        f"{datetime.now():%H:%M:%S} [RETRY] {reason}, "
                         f"waiting {delay}s (attempt {attempt + 1}/{self._max_retries})",
                         flush=True,
                     )
