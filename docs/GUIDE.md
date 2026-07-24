@@ -156,6 +156,7 @@ graph-rag --config /path/to/config.yaml <subcommand>
 | `graph-rag serve` | Start MCP **HTTP** server on configured host:port |
 | `graph-rag ingest --source <name>` | Ingest documents from a registered source |
 | `graph-rag rebuild [--source <name>]` | Clear and reingest (all or one source) |
+| `graph-rag retry-extraction [--source <name>]` | Retry entity extraction for previously failed chunks |
 | `graph-rag search "<query>"` | Search the documentation memory |
 | `graph-rag stats` | Show graph and vector store statistics |
 | `graph-rag list-sources` | List all registered sources |
@@ -317,6 +318,7 @@ To allow connections from other machines:
 | `list_docs` | `source: str = ""` | List all ingested documents, optionally filtered by source |
 | `graph_stats` | — | Graph/vector/registry/annotation statistics |
 | `rebuild` | `source: str = ""` | Clear and reingest; auto-reconciles annotations |
+| `retry_extraction` | `source: str = ""` | Retry entity extraction for chunks that failed in a previous ingestion |
 
 ### Annotation tools
 
@@ -565,6 +567,7 @@ llm:
   base_url: http://localhost:11434
   api_key: null
   timeout: 300
+  suppress_debug_info: true # silence litellm stdout noise (default)
 
 embedding:
   provider: sentence-transformers   # sentence-transformers | openai | azure | cohere
@@ -593,8 +596,7 @@ extraction:
   enabled: true             # true: full hybrid (vector + entity graph)
                             # false: vector-only mode (no LLM, fast ingestion)
   fail_gracefully: true     # if true, errors don't crash ingestion
-  max_retries: 3            # retries on rate limit / resource exhaustion
-  retry_base_delay: 2.0     # base delay (seconds) for exponential backoff
+  max_retries: 3            # retries on rate limit / transient errors (delegated to litellm)
   rate_limit_delay: 0.0     # delay (seconds) between LLM calls; set >0 for free-tier models
 
 annotations:
@@ -865,8 +867,8 @@ This prevents wasting time ingesting files when the key is bad. The result
 JSON includes `extraction_status: "auth_error"`.
 
 Non-auth errors (rate limit, network) do **not** abort ingestion — the key
-might be fine, just transiently unavailable. Extraction proceeds and may
-fail per-chunk, caught by `fail_gracefully`.
+might be fine, just transiently unavailable. Extraction proceeds with
+per-chunk fault tolerance (see [Per-chunk fault tolerance](#per-chunk-fault-tolerance)).
 
 #### Graceful failure (`fail_gracefully: true`)
 
@@ -881,14 +883,45 @@ The result JSON includes `extraction_status` indicating the outcome:
 
 | Status | Meaning |
 |---|---|
-| `ok` | Extraction completed successfully |
+| `ok` | Extraction completed successfully (all chunks) |
+| `partial` | Some chunks failed extraction; others succeeded |
 | `auth_error` | API key invalid — ingestion aborted |
 | `disabled` | `extraction.enabled: false` — skipped |
-| `failed` | Extraction failed after retries — `entities_extracted: 0` |
+| `failed` | Extraction failed completely — `entities_extracted: 0` |
 | `no_chunks` | No chunks to process |
 
 Set `fail_gracefully: false` to raise on any extraction error (useful for
 CI/CD where you want to catch issues early).
+
+#### Per-chunk fault tolerance
+
+When a chunk fails extraction after all retries (rate limit, connection
+reset, timeout, etc.), it is logged and **skipped** — the remaining chunks
+are still processed:
+
+```
+17:26:46 [CHUNK_FAILED] abc123 (docs/guide.md): APIError: peer closed connection
+17:26:46 [EXTRACT] 181/391 — entities=540, relations=120, failed=1
+17:26:55 [EXTRACT_PARTIAL] 3 chunk(s) failed extraction
+```
+
+Failed chunk IDs are persisted to `<memory_dir>/failed_chunks.json` for
+later retry (see [Retry extraction](#retry-extraction)).
+
+The ingestion result JSON includes:
+
+```json
+{
+  "extraction_status": "partial",
+  "entities_extracted": 1170,
+  "relations_extracted": 280,
+  "chunks_failed_extraction": 3,
+  "failed_chunk_ids": ["abc123", "def456", "ghi789"]
+}
+```
+
+A partial graph is fully usable — vector search covers 100% of chunks;
+only entity graph expansion is limited to successfully extracted chunks.
 
 ### Rate limit handling
 
@@ -899,10 +932,12 @@ requests).
 
 Two mechanisms mitigate this:
 
-1. **Retry with exponential backoff** — when a rate limit error is received
-   (`ResourceExhausted`, `429`, `rate limit`), the call is retried up to
-   `max_retries` times with delays of `retry_base_delay * 2^attempt`
-   (default: 2s, 4s, 8s).
+1. **Litellm retry** — `max_retries` is passed directly to
+   `litellm.completion()`, which delegates to the OpenAI client's built-in
+   retry with exponential backoff + jitter (0.5s → 8.0s cap). Retries
+   cover rate limit (429), 5xx server errors, connection resets, and
+   timeouts. The backoff timing is managed by litellm and respects
+   `Retry-After` headers sent by the server.
 
 2. **Delay between calls** — `rate_limit_delay` adds a fixed delay (in
    seconds) between consecutive LLM calls during extraction. Set to `0.0`
@@ -912,7 +947,6 @@ Two mechanisms mitigate this:
 ```yaml
 extraction:
   max_retries: 3
-  retry_base_delay: 2.0
   rate_limit_delay: 1.0   # 1s between calls → 261 chunks ≈ 4.5 min
 ```
 
@@ -920,6 +954,75 @@ extraction:
 > aggressive rate limits. A 261-chunk document with `rate_limit_delay: 1.0`
 > takes ~4.5 minutes. For production use, choose a paid model or reduce the
 > chunk count (`chunking.max_chunk_tokens`).
+
+### Suppressing litellm debug output
+
+Litellm prints debug messages to stdout (e.g. "Provider List",
+"Give Feedback / Get Help") which can pollute the stdio MCP protocol.
+Set `suppress_debug_info: true` (default) to silence this:
+
+```yaml
+llm:
+  suppress_debug_info: true   # default, silences litellm stdout noise
+```
+
+### Retry extraction
+
+When extraction fails for some chunks (after all retries), the failed
+chunk IDs are persisted to `<memory_dir>/failed_chunks.json`. You can
+retry extraction for only those chunks without re-ingesting the entire
+source — no re-parsing, no re-embedding, only the LLM calls needed.
+
+**CLI:**
+
+```bash
+# Retry all failed chunks
+graph-rag retry-extraction
+
+# Retry only chunks from a specific source
+graph-rag retry-extraction --source project-docs
+```
+
+**MCP tool:**
+
+```
+retry_extraction(source?: str)
+```
+
+**What it does:**
+
+1. Reads `failed_chunks.json`
+2. Reconstructs `Chunk` objects from the graph store (no re-parsing)
+3. Validates LLM auth before retrying
+4. Re-runs entity extraction with the same fault tolerance
+5. Updates `failed_chunks.json`: removes succeeded chunks, keeps still-failing ones
+
+**Result JSON:**
+
+```json
+{
+  "total_failed": 15,
+  "retried": 14,
+  "succeeded": 12,
+  "still_failed": 2,
+  "skipped": 1,
+  "entities_extracted": 36,
+  "relations_extracted": 8,
+  "extraction_status": "partial",
+  "still_failed_ids": ["id1", "id2"]
+}
+```
+
+Chunks that no longer exist in the graph store (removed by a rebuild) are
+skipped and logged:
+
+```
+17:30:15 [SKIP] abc123 not found in graph store (removed?)
+```
+
+The `failed_chunks.json` file is managed in **replace mode**: each
+ingestion run replaces the file with the current set of failures. A
+successful `retry-extraction` run clears the file entirely.
 
 ---
 

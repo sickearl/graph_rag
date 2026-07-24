@@ -18,6 +18,9 @@ pip install -e ".[dev]"
 # Ingest local docs
 graph-rag ingest --source project-docs
 
+# Retry entity extraction for chunks that failed (no re-ingestion)
+graph-rag retry-extraction
+
 # Start MCP stdio server (default)
 graph-rag
 
